@@ -1,9 +1,11 @@
 """
 Halley RECORD mode shim for the OpenAI Python SDK.
 
-Patches `httpx.Client.send` to intercept every HTTP request/response,
-capturing the FULL RAW JSON payloads (not the gen_ai-semantic subset).
-This is the bit-fidelity capture path described in D53.
+Patches `send` on the sync and async clients of httpx and httpx2 (see `_http.py`)
+and captures each JSON POST to OpenAI with its response as FULL RAW JSON payloads
+(not the gen_ai-semantic subset). This is the bit-fidelity capture path described
+in D53. Other requests are forwarded untouched. A streamed response is forwarded
+and not captured.
 
 Usage (one-line import at the top of the agent):
 
@@ -17,19 +19,18 @@ a v1 fixture to HALLEY_FIXTURES_DIR.
 """
 
 import atexit
-import json
 import os
 import time
 import uuid
+from typing import Any
 
-import httpx
-
+from halley_sdk import _http
 from halley_sdk.canonical import canonical_hash
 from halley_sdk.fixture_writer import write_fixture
 
 # ── State ─────────────────────────────────────────────────────────────────
 
-_original_send: object = None
+_originals: _http.Originals = {}
 _observations: list[dict] = []
 _run_id: str = ""
 _call_index: int = 0
@@ -40,54 +41,68 @@ def _make_run_id() -> str:
     return uuid.uuid4().hex
 
 
-# ── httpx.Client.send monkey-patch ────────────────────────────────────────
+# ── Client.send monkey-patch ──────────────────────────────────────────────
 
-def _patched_send(self: httpx.Client, request: httpx.Request, **kwargs) -> httpx.Response:
-    """Intercept httpx requests to OpenAI, capture raw req+resp bodies."""
-    global _call_index
+def _original_send(self: Any, request: Any, **kwargs) -> Any:
+    """Send through the unpatched client of the library the request comes from."""
+    return _originals[(_http.library_of(request), _http.SYNC)](self, request, **kwargs)
 
+
+async def _original_send_async(self: Any, request: Any, **kwargs) -> Any:
+    """The async counterpart of _original_send."""
+    return await _originals[(_http.library_of(request), _http.ASYNC)](self, request, **kwargs)
+
+
+def _request_body(request: Any) -> dict | None:
+    """The JSON body of a POST to OpenAI, or None for a request to leave alone."""
     url = str(request.url)
     is_openai = (
         "api.openai.com" in url
         or "openai" in url.lower()
     ) and request.method == "POST"
-
     if not is_openai:
-        return _original_send(self, request, **kwargs)
+        return None
+    return _http.read_json(request, "content")
 
-    # Capture the raw request body BEFORE the call.
-    request_body = None
-    try:
-        raw_bytes = request.content
-        if raw_bytes:
-            request_body = json.loads(raw_bytes)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        pass
 
-    started_at_ms = int(time.time() * 1000)
-
-    # Forward the call untouched to the real provider.
-    response = _original_send(self, request, **kwargs)
-
+def _capture(request_body: dict, response: Any, started_at_ms: int) -> None:
+    """Record one call from its raw request body and the provider's response."""
     ended_at_ms = int(time.time() * 1000)
 
-    # Capture the raw response body.
-    response_body = None
-    try:
-        resp_text = response.text
-        if resp_text:
-            response_body = json.loads(resp_text)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        pass
+    if not getattr(response, "is_stream_consumed", True):
+        # Reading a streamed body here would take it away from the caller.
+        print("[halley-shim] streamed response not captured", flush=True)
+        return
 
-    if request_body is not None:
-        _record_observation(
-            request_body=request_body,
-            response_body=response_body,
-            started_at_ms=started_at_ms,
-            ended_at_ms=ended_at_ms,
-        )
+    _record_observation(
+        request_body=request_body,
+        response_body=_http.read_json(response, "text"),
+        started_at_ms=started_at_ms,
+        ended_at_ms=ended_at_ms,
+    )
 
+
+def _patched_send(self: Any, request: Any, **kwargs) -> Any:
+    """Forward a request untouched; capture it when it is a call to OpenAI."""
+    request_body = _request_body(request)
+    if request_body is None:
+        return _original_send(self, request, **kwargs)
+
+    started_at_ms = int(time.time() * 1000)
+    response = _original_send(self, request, **kwargs)
+    _capture(request_body, response, started_at_ms)
+    return response
+
+
+async def _patched_send_async(self: Any, request: Any, **kwargs) -> Any:
+    """The async counterpart of _patched_send."""
+    request_body = _request_body(request)
+    if request_body is None:
+        return await _original_send_async(self, request, **kwargs)
+
+    started_at_ms = int(time.time() * 1000)
+    response = await _original_send_async(self, request, **kwargs)
+    _capture(request_body, response, started_at_ms)
     return response
 
 
@@ -144,14 +159,13 @@ def _record_observation(
 # ── Patch / unpatch ──────────────────────────────────────────────────────
 
 def patch() -> None:
-    """Activate RECORD mode: monkey-patch httpx.Client.send."""
-    global _original_send, _run_id, _call_index, _patched, _observations
+    """Activate RECORD mode: monkey-patch Client.send."""
+    global _originals, _run_id, _call_index, _patched, _observations
 
     if _patched:
         return
 
-    _original_send = httpx.Client.send
-    httpx.Client.send = _patched_send
+    _originals = _http.patch_send(_patched_send, _patched_send_async)
     _run_id = _make_run_id()
     _call_index = 0
     _observations = []
@@ -162,11 +176,11 @@ def patch() -> None:
 
 
 def unpatch() -> None:
-    """Deactivate RECORD mode: restore original httpx.Client.send."""
+    """Deactivate RECORD mode: restore the original Client.send."""
     global _patched
     if not _patched:
         return
-    httpx.Client.send = _original_send
+    _http.restore_send(_originals)
     _patched = False
 
 

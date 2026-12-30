@@ -1451,3 +1451,25 @@ actually is. The durable guard is the clean-room build itself — building from 
 `git ls-files` output (or a fresh clone) with `--no-cache`. A `docker compose build
 --no-cache ingester` step in CI from a clean checkout would catch the image form of
 Blocker B directly (same candidate follow-up noted in D55).
+
+---
+
+## 2026-12-29
+
+### D57. The Python shim patches httpx and httpx2, sync and async, and pure mode refuses provider hosts.
+
+openai 3.76 sends through httpx2, not httpx. A shim that patched only `httpx.Client.send`
+saw none of its calls: a pure replay let the request reach the provider and reported 0 live
+calls. The shim now replaces `send` on the sync and async clients of both libraries
+(`sdk-py/halley_sdk/_http.py`).
+
+Pure mode's promise is that nothing reaches the provider, so it no longer rests on
+interception alone. A request to a provider host that the cassette cannot answer ends the
+run as a miss, and name resolution of a provider host is refused for libraries the shim does
+not patch. A replay that served nothing fails in the evaluator as `replay.calls_served`,
+where it is judged once per fixture: an exit handler in the shim would run in every
+Python child process of the agent.
+
+**Tradeoff:** a pure replay that used to make an uncounted GET to the provider, such as a
+model listing, now fails. Limits are listed in `docs/fixture-format.md`, "Requests the shim
+does not see".
