@@ -33,6 +33,7 @@ of them, the root session:
     rewritten/<name>/       a file the harness rewrites: each version, as <number>-<sha256>
   blobs/sha256/           kept: files read from disk, such as memory files, stored by content
   halley.jsonl            kept: Halley's own entries: file snapshots, savepoints and forks
+  .lock                   an empty file that a run locks while it adds to the cassette
   session.atif-e.jsonl    derived: ATIF v2.0 events, in order
   session.atif.jsonl      derived: a view of the events, steps with their tool actions
 ```
@@ -128,7 +129,8 @@ told to, by an option that says so.
 | `halley session fork` | Starts a new session from a savepoint or an event, with the conversation up to it and the memory the session held there, as far as the cassette has it. |
 
 Recording is meant to run from a harness hook at the end of each turn, so it does not depend on
-anyone remembering, and so every turn has a file snapshot from when it ended.
+anyone remembering, and so every turn has a file snapshot from when it ended. Two runs on one
+cassette do not overlap: the second waits for the first to finish.
 
 The files a harness keeps for a session are of two kinds, and the plugin says which is which.
 Some only grow, as a log does: `record` copies such a file and, run again, adds what it has
