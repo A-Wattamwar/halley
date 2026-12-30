@@ -53,7 +53,9 @@ Four rules:
   again. `record` derives them each time it has added something.
 - **An event is named the same way every time.** An event that comes from a line of a log
   names that line, by file, line number and digest. One that comes from a file the harness
-  rewrites names the file and the digest of the version. An adapter makes the id of an
+  rewrites names the file and the version, by its number and its digest: a file changed back
+  to what it was has two versions of one digest, and a version's number does not change once
+  it is kept. An adapter makes the id of an
   event, and of a trajectory, from what the harness's files hold for it, such as the line's
   own id, and not from the order in which it was read. So an id is the same however much a
   log has grown since, in this version of the adapter and in later ones. An entry of
