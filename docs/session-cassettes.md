@@ -211,6 +211,9 @@ does not depend on it.
   `record` before `fork` has written its entry, and the fork would get a cassette of its own.
 - **A file that only grows, cut or rewritten by its harness.** `record` adds nothing to its
   copy of such a file. How to bring in what the harness wrote in its place is open.
+- **Removing something from a cassette,** such as a credential. What is kept is only added
+  to, and one cassette holds a session with its forks. So the only removal today is to delete
+  the whole cassette, forks included.
 
 ## Privacy
 
