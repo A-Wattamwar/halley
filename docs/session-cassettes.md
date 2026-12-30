@@ -28,7 +28,7 @@ of them, the root session:
 
 ```
 <root session id>/
-  raw/<session id>/       kept: the harness's own log files of each session, byte for byte
+  raw/<session id>/       kept: the harness's own files of each session, byte for byte
   blobs/sha256/<digest>   kept: files read from disk, such as memory files, stored by content
   halley.jsonl            kept: Halley's own entries: file snapshots, savepoints and forks
   session.atif-e.jsonl    derived: ATIF v2.0 events, in order
@@ -50,13 +50,14 @@ Four rules:
   holds anything that is not in what is kept, so when the mapping improves, both are made
   again. `record` derives them each time it has added something.
 - **An event is named the same way every time.** An event that comes from a line of a log
-  names that line, by file, line number and digest. An adapter makes the id of an event, and
-  of a trajectory, from what the log holds for it, such as the line's own id, and not from
-  the order in which it was read. So an id is the same however much the log has grown since,
-  in this version of the adapter and in later ones. An entry of Halley's names its event by
-  trajectory id and event id.
+  names that line, by file, line number and digest. One that comes from a file the harness
+  rewrites names the file and the digest of the version. An adapter makes the id of an
+  event, and of a trajectory, from what the harness's files hold for it, such as the line's
+  own id, and not from the order in which it was read. So an id is the same however much a
+  log has grown since, in this version of the adapter and in later ones. An entry of
+  Halley's names its event by trajectory id and event id.
 - **Files read from disk are stored once**, under the SHA-256 of their content. What came
-  from the harness's log stays in `raw/` and is not copied to `blobs/`.
+  from the harness's own files stays in `raw/` and is not copied to `blobs/`.
 
 Deriving is checked before it replaces anything. If an entry of Halley's would name an event
 that is no longer there, the new events file is not put in place, the last one stays, and the
@@ -123,12 +124,22 @@ told to, by an option that says so.
 Recording is meant to run from a harness hook at the end of each turn, so it does not depend on
 anyone remembering, and so every turn has a file snapshot from when it ended.
 
+The files a harness keeps for a session are of two kinds, and the plugin says which is which.
+Some only grow, as a log does: `record` copies such a file and, run again, adds what it has
+gained. Others the harness rewrites, such as a file of settings: `record` copies such a file
+again whenever it has changed, each version under its digest. The adapter reads both kinds.
+If a file that only grows no longer begins with what `raw/` holds, because the harness cut or
+rewrote it, `record` leaves its copy as it is, adds nothing to it, and says so. It still
+takes its file snapshot.
+
 ## Harness support
 
 The session commands are the same for every harness. What differs by harness lives in a plugin:
-a separate Python package that Halley finds once it is installed. A plugin gives three things.
+a separate Python package that Halley finds once it is installed. A plugin gives four things.
 
-- **An adapter** that turns the harness's log into ATIF events. It is an adapter for the `atif`
+- **The files of a session:** where the harness keeps them, which only grow, and which it
+  rewrites.
+- **An adapter** that turns the harness's files into ATIF events. It is an adapter for the `atif`
   package, so it also works with that package on its own. The `atif` package ships adapters for
   other harnesses, among them Claude Code, Codex CLI and Cursor.
 - **The memory:** which files to snapshot, when the harness reads them, and what memory the
@@ -147,8 +158,8 @@ earlier point, fork.
 
 ## Fork
 
-A fork is a new session of the harness, with a log of its own. It is recorded in the cassette
-of the session it was made from. Its log goes under `raw/` beside its parent's. Its events go
+A fork is a new session of the harness, with files of its own. It is recorded in the cassette
+of the session it was made from. Its files go under `raw/` beside its parent's. Its events go
 into the same events file, as a trajectory that names its parent trajectory and the event it
 left from. A fork of a fork goes into that cassette too. The parent is not changed.
 
@@ -198,6 +209,8 @@ does not depend on it.
   out and the fork marked as leaving out its parent's steps, is open.
 - **A harness that gives a session its id only once it has started.** Its hook could run
   `record` before `fork` has written its entry, and the fork would get a cassette of its own.
+- **A file that only grows, cut or rewritten by its harness.** `record` adds nothing to its
+  copy of such a file. How to bring in what the harness wrote in its place is open.
 
 ## Privacy
 
