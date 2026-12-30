@@ -1502,3 +1502,25 @@ interleave.
 **Tradeoff:** the two paths no longer name files the shim writes; the entries are read with
 `load_served`. A call a surviving child serves after the run is evaluated is missed. Each
 process that makes a live call still writes a hybrid cassette of its own.
+
+### D60. A miss in a thread the agent started ends the process at once.
+
+`SystemExit` raised in a thread the agent started ends that thread alone. A pure-mode miss or
+the irreversible-tool guard in such a thread left the run going: it exited 0, or waited for the
+thread's answer for as long as the agent chose to wait (#4).
+
+`_end_run` in `sdk-py/halley_sdk/replayer.py` reports the replay first. In the main thread it
+raises `SystemExit`, as before. In any other thread it flushes the standard streams and calls
+`os._exit` with the same status, 78 or 79.
+
+An exception ends a thread alone as well. So from a thread the process is ended whatever the
+report does. If the miss cannot be printed, as on a closed standard output, or the hybrid
+cassette cannot be written, the error is printed on the standard error, if that can be done,
+and the status is the same. In the main thread such an error is raised, as before.
+
+Set aside: stopping the main thread from the worker, with an interrupt or a signal, and forcing
+the status when the process exits. Whether the run then ends is up to the agent, which can
+catch the interrupt or handle the signal itself.
+
+**Tradeoff:** from a thread, the agent's `finally` blocks and exit handlers do not run. The
+calls served before the miss are already on disk (D59).

@@ -380,10 +380,14 @@ a hybrid miss records it with an empty body.
 
 ### Threads and child processes
 
-A miss raises `SystemExit` where the call was made. In a thread the agent
-started itself that ends the thread, not the run, and the run exits 0. Under
-`asyncio`, or when the caller collects the result of a `ThreadPoolExecutor`
-future, the exit reaches the main thread and the run exits 78.
+A miss ends the run with exit 78, whichever thread made the call. The
+irreversible-tool guard ends it with 79 the same way. In the main thread the
+shim raises `SystemExit`, so the agent's `finally` blocks and exit handlers
+run. In any other thread `SystemExit` would end that thread alone, so the shim
+flushes the standard streams and ends the process at once. Nothing else of the
+agent's runs then: no `finally` block and no exit handler. The process ends
+there even if the shim cannot print the miss, as on a closed standard output;
+it then says why on the standard error, if it can.
 
 Every Python process the agent starts loads the shim. Each writes the calls it
 serves, as it serves them, to a file of its own, and the run is evaluated on
