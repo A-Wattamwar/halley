@@ -113,7 +113,7 @@ a separate Python package that Halley finds once it is installed. A plugin gives
   package, so it also works with that package on its own. The `atif` package ships adapters for
   other harnesses, among them Claude Code, Codex CLI and Cursor.
 - **The memory files** to snapshot: the files the harness loaded into the agent.
-- **A launcher** that starts a session from a fork point.
+- **A launcher** that fixes the id of a new session and starts it from a fork point.
 
 The first plugin is for Kiro CLI. It is a separate, private package and is not in this
 repository.
@@ -150,8 +150,12 @@ writes ATIF's own fields. ATIF does not report a parent that is not in the file,
 before a new events file is put in place covers a fork's parent too.
 
 Starting the forked session differs by harness, so it is the work of the plugin's launcher.
-Halley gives it the conversation up to the fork point and the memory files of the snapshot, and
-it starts the harness from them. A launcher can break when its harness changes; the cassette
+The launcher fixes the new session's id before the session starts, and `fork` writes its entry
+with that id first. `record` then knows the session is a fork from its first turn. Halley gives
+the launcher the conversation up to the fork point and the memory files of the snapshot, and
+it starts the harness from them. If the launcher fails, the entry stays and names a session
+with no events. A session started as a fork by any other means has no entry, and `record`
+gives it a cassette of its own. A launcher can break when its harness changes; the cassette
 does not depend on it.
 
 ## What a session cassette does not hold
@@ -166,6 +170,8 @@ does not depend on it.
 - **What a fork's own log repeats.** A harness may write the conversation a fork started from
   into the fork's log. Whether those lines become steps of the fork's trajectory, or are left
   out and the fork marked as leaving out its parent's steps, is open.
+- **A harness that gives a session its id only once it has started.** Its hook could run
+  `record` before `fork` has written its entry, and the fork would get a cassette of its own.
 
 ## Privacy
 
