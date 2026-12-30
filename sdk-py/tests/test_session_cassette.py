@@ -3,9 +3,13 @@
 Every file a test adds is written by the test. No recorded session is read.
 """
 
+import fcntl
 import os
 import stat
 import subprocess
+import sys
+import time
+from pathlib import Path
 
 import pytest
 
@@ -358,3 +362,109 @@ def test_a_cassette_is_refused_when_git_cannot_answer(tmp_path):
     (broken / ".git").write_text("gitdir: /nowhere/at/all\n")
     with pytest.raises(InsideWorkTree, match="could not say"):
         _make(broken / "sessions")
+
+
+# ── One writer at a time ──────────────────────────────────────────────────
+
+# Takes the cassette for writing in a process of its own. It leaves one file just before it
+# asks for the lock, and another once it has it.
+SECOND_WRITER = (
+    "import fcntl, sys\n"
+    "from halley_sdk.session.cassette import Cassette\n"
+    "flock = fcntl.flock\n"
+    "def asking(*arguments):\n"
+    "    open(sys.argv[3], 'w').close()\n"
+    "    flock(*arguments)\n"
+    "fcntl.flock = asking\n"
+    "with Cassette(sys.argv[1], sys.argv[2]).writing():\n"
+    "    open(sys.argv[4], 'w').close()\n"
+)
+
+
+@pytest.fixture
+def second_writer(tmp_path):
+    """Start a second writer on a cassette, and come back once it is asking for the lock.
+
+    Gives its process, and the file it leaves once it holds the lock.
+    """
+    started = []
+
+    def start(sessions):
+        sdk = Path(__file__).resolve().parents[1]
+        asking, entered = tmp_path / "asking", tmp_path / "entered"
+        process = subprocess.Popen(
+            [sys.executable, "-c", SECOND_WRITER, str(sessions), ROOT, str(asking), str(entered)],
+            env={**os.environ, "PYTHONPATH": str(sdk)},
+        )
+        started.append(process)
+        deadline = time.monotonic() + 60
+        while not asking.exists():
+            assert process.poll() is None, "the second writer ended without asking for the lock"
+            assert time.monotonic() < deadline, "the second writer did not get as far as the lock"
+            time.sleep(0.01)
+        return process, entered
+
+    yield start
+    for process in started:
+        process.kill()
+        process.wait()
+
+
+def _held(directory) -> bool:
+    """Whether a writer holds the cassette at `directory`. Asked without waiting.
+
+    The probe asks for a shared lock, which it is given unless a writer holds the lock for
+    itself alone.
+    """
+    probe = os.open(directory / ".lock", os.O_RDWR)
+    try:
+        fcntl.flock(probe, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(probe)
+    return False
+
+
+def test_a_writer_holds_the_cassette_for_the_length_of_its_block(tmp_path):
+    with Cassette(tmp_path, ROOT).writing():
+        assert _held(tmp_path / ROOT)
+    assert not _held(tmp_path / ROOT)
+
+
+def test_a_second_writer_waits_for_the_first(tmp_path, second_writer):
+    with Cassette(tmp_path / "sessions", ROOT).writing():
+        second, entered = second_writer(tmp_path / "sessions")
+        with pytest.raises(subprocess.TimeoutExpired):
+            second.wait(timeout=0.5)
+        assert not entered.exists()
+    assert second.wait(timeout=60) == 0
+    assert entered.exists()
+
+
+def test_the_cassette_is_free_again_after_a_writer_fails(tmp_path):
+    with pytest.raises(RuntimeError):
+        with Cassette(tmp_path, ROOT).writing():
+            raise RuntimeError("the writer fails")
+    assert not _held(tmp_path / ROOT)
+
+
+@pytest.mark.parametrize("mask", [0o000, 0o777])
+def test_the_file_that_is_locked_is_private_and_empty(tmp_path, umask, mask):
+    umask(mask)
+    with Cassette(tmp_path, ROOT).writing():
+        pass
+    assert _mode(tmp_path / ROOT / ".lock") == 0o600
+    assert (tmp_path / ROOT / ".lock").read_bytes() == b""
+
+
+def test_a_link_where_the_lock_file_would_be_is_not_followed(tmp_path):
+    outside = tmp_path / "outside"
+    outside.write_text("as it was")
+    os.chmod(outside, 0o640)
+    (tmp_path / ROOT).mkdir()
+    (tmp_path / ROOT / ".lock").symlink_to(outside)
+    with pytest.raises(OSError):
+        with Cassette(tmp_path, ROOT).writing():
+            pass
+    assert (outside.read_text(), _mode(outside)) == ("as it was", 0o640)

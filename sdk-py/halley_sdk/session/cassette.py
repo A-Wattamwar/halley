@@ -10,10 +10,14 @@ A recording holds everything typed or read in the session, so only the user who 
 read it: every directory made here has mode 700, whatever the umask is. And a cassette inside a
 git work tree is refused unless git ignores it; `refuse_work_tree` says which trees it sees.
 
+`.lock`, in the cassette's directory, is an empty file. A writer holds a lock on it, so that
+one writes at a time.
+
 No harness is known here. Stdlib only, POSIX only.
 """
 
 import contextlib
+import fcntl
 import os
 import re
 import subprocess
@@ -158,11 +162,23 @@ class Cassette:
         """Make the cassette's directories if they are missing, and give the means to add to it.
 
         Raises `InsideWorkTree`, before it makes anything, if `refuse_work_tree` refuses the cassette.
+
+        One writer at a time: a second call, from this process or another, waits until the
+        first block has ended. A call made inside its own block would wait for ever.
         """
         refuse_work_tree(self.directory)
         _make_dir(self.directory / "raw")
         _make_dir(self.directory / "blobs" / "sha256")
-        yield Writer(self)
+        # The lock is on a file of the cassette's own, open for writing: a network file system
+        # asks that of an exclusive lock. A link there is not followed. The system drops the
+        # lock if the process dies.
+        held = os.open(self.directory / ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(held, 0o600)
+            fcntl.flock(held, fcntl.LOCK_EX)
+            yield Writer(self)
+        finally:
+            os.close(held)
 
 
 class Writer:
