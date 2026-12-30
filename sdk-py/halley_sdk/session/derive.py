@@ -21,6 +21,10 @@ later run derives. Such an error comes out as the `OSError` it is.
 `atif` reads an events file with limits of its own: by default 16 MiB a line and 512 MiB a
 file. A cassette whose events pass one cannot be derived until the limit is raised.
 
+An entry of Halley's names an event by its trajectory's id and its own. Deriving anew must
+not lose an event that an entry names, so the caller says which events are named, and if one
+of them is not among the events `atif` reads from the new file, nothing is put in place.
+
 What the adapter writes is copied line for line, and no line is changed. Two kinds of line
 are left out: the opening line of each session's events after the first, since a file has
 one, and a blank line. A later opening line is not compared with the first. A last line
@@ -34,7 +38,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, Iterator, List, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Tuple
 
 import atif
 from atif.adapters import ConvertOptions
@@ -51,6 +55,30 @@ class DeriveError(CassetteError):
 
 
 @dataclass(frozen=True)
+class EventName:
+    """How an entry of Halley's names an event: by the id of its trajectory and its own id.
+
+    So an entry names an event of a trajectory. An event that changes only its session has
+    no trajectory id in ATIF, and cannot be named.
+    """
+
+    trajectory_id: str
+    event_id: str
+
+
+class EventsGone(DeriveError):
+    """Events that entries of Halley's name are not among the events derived. `names` has each once."""
+
+    def __init__(self, names: Iterable[EventName]):
+        self.names = tuple(names)
+        listed = ", ".join(f"{name.event_id!r} of trajectory {name.trajectory_id!r}" for name in self.names)
+        super().__init__(
+            f"Halley's entries name {len(self.names)} event(s) that the events derived do not hold: {listed}. "
+            "The events file and the view were left as they were."
+        )
+
+
+@dataclass(frozen=True)
 class Derived:
     """What deriving made: the events file, the view, and what was reported while making them.
 
@@ -63,7 +91,7 @@ class Derived:
     findings: Tuple[Any, ...]
 
 
-def derive(writer: Writer, adapter: Any) -> Derived:
+def derive(writer: Writer, adapter: Any, named: Iterable[EventName] = ()) -> Derived:
     """Make the cassette's events file and its view anew from the files it keeps, and put them in place.
 
     `adapter` is an `atif` adapter that reads a directory: it has
@@ -72,9 +100,14 @@ def derive(writer: Writer, adapter: Any) -> Derived:
     `options.session_id`. The staged directory is named by the session's id. Its files are
     the cassette's own under other names, so the adapter must not write to them.
 
+    `named` are the events that Halley's entries name. The caller reads them from the
+    entries, and reads a correction in place of the entry it corrects.
+
     Raises `DeriveError` if the cassette holds no session's files, if the adapter fails, if
-    what it wrote is not an ATIF events file, or if `atif` cannot make the view from it. The
-    events file and the view the cassette had then stay.
+    what it wrote is not an ATIF events file, or if `atif` cannot make the view from it.
+    Raises `EventsGone`, which is a `DeriveError`, if an event that is `named` is not among
+    the events `atif` reads from the new file. The events file and the view the cassette had
+    then stay.
     """
     cassette = writer.cassette
     root = cassette.directory.name
@@ -97,6 +130,15 @@ def derive(writer: Writer, adapter: Any) -> Derived:
             # one as cut short, it could not read a line that the file holds.
             if any(finding.rule_id == "reader-truncated-tail" for finding in read):
                 raise DeriveError("`atif` could not read the last line of the events, so the view would lack it")
+            # The events held are the ones `atif` read, not the ones the lines seem to hold.
+            held = {
+                EventName(record.trajectory_id, record.event.event_id)
+                for record in document.events
+                if record.trajectory_id is not None
+            }
+            gone = [name for name in dict.fromkeys(named) if name not in held]
+            if gone:
+                raise EventsGone(gone)
             consolidated = atif.consolidate(document, on_finding=findings.append)
             with _private(view) as file:
                 atif.dump(consolidated, file)

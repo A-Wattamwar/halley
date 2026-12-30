@@ -21,7 +21,7 @@ from atif.findings import Finding, Severity
 from halley_sdk.session import cassette
 from halley_sdk.session import derive as derive_module
 from halley_sdk.session.cassette import Cassette
-from halley_sdk.session.derive import EVENTS, VIEW, Derived, DeriveError, derive
+from halley_sdk.session.derive import EVENTS, VIEW, Derived, DeriveError, EventName, EventsGone, derive
 
 ROOT = "0b7f6a52-1c3e-4d8a-9f60-2e5d7c8b9a10"
 # Two more sessions of the cassette: one whose id sorts before the root's, one after.
@@ -579,3 +579,141 @@ def test_what_reading_and_consolidating_reported_is_given_back_after_the_adapter
     # The events file still holds every line the adapter wrote.
     assert len(derived.events.read_bytes().splitlines()) == 5
     assert _entries(held.directory) == DERIVED
+
+
+# ── The events Halley's entries name ──────────────────────────────────────
+
+# An entry of Halley's names an event by trajectory id and event id. No entry is written yet,
+# so these are the names entries would hold, written by hand.
+
+
+def test_when_every_event_an_entry_names_is_there_the_files_are_made(held, record):
+    record(PROMPT + REPLY)
+    record(PROMPT_2, session_id=AFTER)
+    named = [EventName(ROOT, "reply-1"), EventName(ROOT, f"{ROOT}:opened"), EventName(AFTER, "prompt-2")]
+    derived = _derive(held, named=named)
+    assert derived.events.read_bytes() == b"".join(_lines(_records(ROOT, PROMPT + REPLY)) + _lines(_records(AFTER, PROMPT_2))[1:])
+    assert _entries(held.directory) == DERIVED
+
+
+def test_when_an_event_an_entry_names_is_gone_the_last_files_stay_and_the_names_are_said(held, record):
+    record(PROMPT + REPLY)
+    last = _derive(held, named=[EventName(ROOT, "reply-1")])
+    last = (last.events.read_bytes(), last.view.read_bytes())
+
+    class Renaming(MadeUp):
+        """A later version of the adapter, which gives the reply another id."""
+
+        def import_path(self, source, destination, *, options=None):
+            result = super().import_path(source, destination, options=options)
+            destination.write_bytes(destination.read_bytes().replace(b'"reply-1"', b'"reply-one"'))
+            return result
+
+    named = [EventName(ROOT, "prompt-1"), EventName(ROOT, "reply-1"), EventName(ROOT, "savepoint-9")]
+    with pytest.raises(EventsGone) as raised:
+        _derive(held, Renaming(), named=named)
+    assert raised.value.names == (EventName(ROOT, "reply-1"), EventName(ROOT, "savepoint-9"))
+    assert isinstance(raised.value, DeriveError)
+    assert "'reply-1'" in str(raised.value) and "'savepoint-9'" in str(raised.value) and "'prompt-1'" not in str(raised.value)
+    assert ((held.directory / EVENTS).read_bytes(), (held.directory / VIEW).read_bytes()) == last
+    assert _entries(held.directory) == DERIVED
+
+
+def test_when_an_event_an_entry_names_was_never_there_no_file_is_made(held, record):
+    record(PROMPT)
+    with pytest.raises(EventsGone):
+        _derive(held, named=[EventName(ROOT, "reply-1")])
+    assert _entries(held.directory) == NOT_DERIVED
+
+
+def test_an_event_of_the_same_id_in_another_trajectory_is_not_the_event_named(held, record):
+    record(PROMPT)
+    record(REPLY, session_id=AFTER)
+    with pytest.raises(EventsGone) as raised:
+        _derive(held, named=[EventName(AFTER, "prompt-1"), EventName(ROOT, "reply-1"), EventName(ROOT, "prompt-1")])
+    assert raised.value.names == (EventName(AFTER, "prompt-1"), EventName(ROOT, "reply-1"))
+
+
+def test_an_event_is_named_by_its_trajectory_which_need_not_be_its_session(held, record):
+    record(PROMPT)
+
+    class WithRun(MadeUp):
+        """An adapter whose session has a second trajectory, a run of its own with one step."""
+
+        def import_path(self, source, destination, *, options=None):
+            run = [
+                {**record, "trajectory_id": "run-1"}
+                for record in _records(options.session_id, _event("run-step-1", 4, "agent", "done"))[1:]
+            ]
+            run[0]["event"]["event_id"] = "run-1:opened"
+            atif.write_raw_records(_records(options.session_id, PROMPT) + run, destination)
+            return ConvertResult()
+
+    derived = _derive(held, WithRun(), named=[EventName("run-1", "run-step-1"), EventName(ROOT, "prompt-1")])
+    assert _steps(derived.view) == [(ROOT, "user", "hello"), ("run-1", "agent", "done")]
+    with pytest.raises(EventsGone) as raised:
+        _derive(held, WithRun(), named=[EventName(ROOT, "run-step-1")])
+    assert raised.value.names == (EventName(ROOT, "run-step-1"),)
+
+
+def test_an_event_that_changes_only_its_session_has_no_trajectory_and_cannot_be_named(held, record):
+    record(PROMPT)
+
+    class Retitling(MadeUp):
+        """An adapter that also writes a session's title, as ATIF has it: an event with no trajectory id."""
+
+        def import_path(self, source, destination, *, options=None):
+            title = {
+                "type": "event",
+                "session_id": options.session_id,
+                "event": {"event_id": "title-1", "timestamp": "2026-01-05T10:00:05.000Z", "session": {"title": "a session"}},
+            }
+            atif.write_raw_records(_records(options.session_id, PROMPT) + [title], destination)
+            return ConvertResult()
+
+    derived = _derive(held, Retitling(), named=[EventName(ROOT, "prompt-1")])
+    assert atif.validate(derived.events) == []
+    for name in (EventName(ROOT, "title-1"), EventName(None, "title-1")):
+        with pytest.raises(EventsGone) as raised:
+            _derive(held, Retitling(), named=[name])
+        assert raised.value.names == (name,)
+
+
+@pytest.mark.parametrize("last", UNREADABLE_TO_ATIF, ids=["a-byte-order-mark", "half-a-surrogate-pair"])
+def test_an_event_in_a_line_that_atif_cannot_read_is_not_held(held, record, last):
+    record(PROMPT)
+    with pytest.raises(DeriveError) as raised:
+        _derive(held, Writing(b"".join(_lines(_records(ROOT, PROMPT + REPLY))[:-1]) + last), named=[EventName(ROOT, "reply-1")])
+    assert not isinstance(raised.value, EventsGone)
+    assert _entries(held.directory) == NOT_DERIVED
+
+
+def test_an_event_named_twice_is_said_once(held, record):
+    record(PROMPT)
+    gone = EventName(ROOT, "reply-1")
+    with pytest.raises(EventsGone) as raised:
+        _derive(held, named=iter([gone, EventName(ROOT, "prompt-1"), gone]))
+    assert raised.value.names == (gone,)
+
+
+def test_a_record_that_is_not_an_event_does_not_hold_an_event_named(held, record):
+    record(PROMPT)
+
+    class Noting(MadeUp):
+        """An adapter that also writes a record of its own kind, which is not an event."""
+
+        def import_path(self, source, destination, *, options=None):
+            note = {
+                "type": "extension",
+                "session_id": options.session_id,
+                "trajectory_id": options.session_id,
+                "extension": {"namespace": "org.example.made-up", "data": {"event_id": "note-1"}},
+                "event": {"event_id": "note-1"},
+            }
+            atif.write_raw_records(_records(options.session_id, PROMPT) + [note], destination)
+            return ConvertResult()
+
+    assert _entries(_derive(held, Noting()).events.parent) == DERIVED
+    with pytest.raises(EventsGone) as raised:
+        _derive(held, Noting(), named=[EventName(ROOT, "note-1")])
+    assert raised.value.names == (EventName(ROOT, "note-1"),)
