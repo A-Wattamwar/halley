@@ -57,25 +57,33 @@ These are git's techniques: content addressing, parent pointers and named refere
 Memory is the set of files a harness loads into an agent at the start of a session:
 instructions, rules, notes the agent keeps between sessions.
 
-A **memory snapshot** is an extension record: the event it belongs to, and for each file its
-path and digest. The bytes go to `blobs/`.
+A **memory snapshot** is an extension record: the event it belongs to, and the name and digest
+of each file or text it holds. The bytes go to `blobs/`.
 
 - **At the start of a session:** taken from the harness's log when the log holds the opening
   context.
-- **At a savepoint:** taken by reading the files at that moment. A file can change between two
-  events without the session doing it, so a later snapshot cannot be worked out afterwards.
+- **At the end of every turn:** taken by reading the files at that moment, when recording runs
+  from the harness's hook. A file that has not changed adds no bytes: they are already in
+  `blobs/`.
+- **At a savepoint:** taken the same way, at the moment the savepoint is named.
+
+A file can change between two events without the session doing it, so the memory at a point
+cannot be worked out afterwards; it has to be read when it is. A fork takes the last snapshot
+at or before the point it leaves from. With recording run from the hook, that is the memory as
+it was at the end of a turn or at a savepoint, and the nearest earlier snapshot for a point
+inside a turn.
 
 ## Commands
 
 | Command | What it does |
 | :-- | :-- |
-| `halley session record` | Imports a session from a harness into a cassette. Run again, it appends what is new. |
+| `halley session record` | Imports a session from a harness into a cassette, and snapshots the memory files as they are when it runs. Run again, it appends what is new. |
 | `halley session play` | Prints a cassette in order: prompts, reasoning, tool calls and results, replies. Can stop at an event. |
 | `halley session savepoint` | Names an event, with a required note, and takes a memory snapshot. |
-| `halley session fork` | Starts a new session from a savepoint or an event. |
+| `halley session fork` | Starts a new session from a savepoint or an event, with the conversation up to it and the memory of the last snapshot at or before it. |
 
 Recording is meant to run from a harness hook at the end of each turn, so it does not depend on
-anyone remembering.
+anyone remembering, and so every turn has the memory it ended with.
 
 ## Adapters
 
@@ -130,6 +138,6 @@ One pull request each, stacked:
 2. The Kiro CLI adapter: log to ATIF events, with hand-written fixtures.
 3. `record`: the cassette directory, blobs, the view.
 4. `play`.
-5. `savepoint` and memory snapshots.
+5. `savepoint`, and memory snapshots at a savepoint and at each `record`.
 6. `fork`, with the Kiro CLI launcher.
 7. The hook that records at the end of each turn.
