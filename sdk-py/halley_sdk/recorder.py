@@ -14,17 +14,21 @@ Usage (one-line import at the top of the agent):
 Or set HALLEY_RECORD=1 and import halley_sdk (auto-patches on import
 when the env var is set — see __init__.py).
 
-At process exit (via atexit), the captured observations are written as
-a v1 fixture to HALLEY_FIXTURES_DIR.
+The fixture is written once, to HALLEY_FIXTURES_DIR, by the first process of the
+recording when it exits (via atexit). Every Python process that one starts loads
+the shim too. Each keeps the calls it captures in a file of its own as it
+captures them, and the first process writes the fixture from the calls of all of
+them: see `_join_recording`.
 """
 
 import atexit
 import os
+import tempfile
 import time
 import uuid
 from typing import Any
 
-from halley_sdk import _http
+from halley_sdk import _http, _run_files
 from halley_sdk.canonical import canonical_hash
 from halley_sdk.fixture_writer import write_fixture
 
@@ -35,6 +39,15 @@ _observations: list[dict] = []
 _run_id: str = ""
 _call_index: int = 0
 _patched: bool = False
+
+# Where the calls of this recording are kept, and the pid of the process that writes its
+# fixture. The first process of a recording puts both in the environment, for every process
+# it starts.
+CALLS_VAR = "HALLEY_RECORD_CALLS"
+FIRST_VAR = "HALLEY_RECORD_FIRST"
+_TEMP_PREFIX = "halley-record-"
+_calls: str = ""
+_first: str = ""
 
 
 def _make_run_id() -> str:
@@ -145,6 +158,13 @@ def _record_observation(
     }
 
     _observations.append(obs)
+    try:
+        _run_files.append_recorded(_calls, obs)
+    except FileNotFoundError:
+        print(
+            f"[halley-shim] call #{_call_index} is not in the recording: "
+            f"process {_first}, which writes the fixture, has exited"
+        )
     match_key = canonical_hash(request_body)
     print(
         f"[halley-shim] captured call #{_call_index}: "
@@ -156,11 +176,36 @@ def _record_observation(
     _call_index += 1
 
 
+# ── One recording, many processes ────────────────────────────────────────
+
+def _join_recording() -> tuple[str, str]:
+    """`(calls, first)`: where this recording keeps its calls, and the pid of its first process.
+
+    Every Python process the agent starts loads the shim. If each wrote the fixture when it
+    exited, the fixture would hold the calls of whichever exited last. So one process writes
+    it: the first to load the shim. It makes a private directory for the calls, and names the
+    directory and itself in the environment, which the processes it starts inherit. Each of
+    those only adds its calls to the directory.
+
+    A process that replaces itself with `exec` keeps its pid and its environment, so it is
+    still the first, and takes up the directory it made before.
+    """
+    calls, first = os.environ.get(CALLS_VAR), os.environ.get(FIRST_VAR)
+    me = str(os.getpid())
+    if calls and first and first != me:
+        return calls, first
+    if not (calls and first == me and os.path.isdir(f"{calls}.d")):
+        calls = os.path.join(tempfile.mkdtemp(prefix=_TEMP_PREFIX), "calls")
+        _run_files.start_recording(calls)
+        os.environ[CALLS_VAR], os.environ[FIRST_VAR] = calls, me
+    return calls, me
+
+
 # ── Patch / unpatch ──────────────────────────────────────────────────────
 
 def patch() -> None:
     """Activate RECORD mode: monkey-patch Client.send."""
-    global _originals, _run_id, _call_index, _patched, _observations
+    global _originals, _run_id, _call_index, _patched, _observations, _calls, _first
 
     if _patched:
         return
@@ -169,6 +214,7 @@ def patch() -> None:
     _run_id = _make_run_id()
     _call_index = 0
     _observations = []
+    _calls, _first = _join_recording()
     _patched = True
 
     atexit.register(_on_exit)
@@ -185,17 +231,39 @@ def unpatch() -> None:
 
 
 def _on_exit() -> None:
-    """Write the fixture at process exit."""
-    if not _observations:
+    """At process exit: the first process of the recording writes the fixture.
+
+    Any other process has nothing to do here. Its calls are in the recording's directory
+    already. So is a forked child's: it has its parent's memory, and a pid of its own.
+    """
+    if str(os.getpid()) != _first:
+        return
+
+    observations = _run_files.load_recorded(_calls)
+    _run_files.end_recording(_calls)
+    made = os.path.dirname(_calls)
+    if os.path.basename(made).startswith(_TEMP_PREFIX):
+        try:
+            os.rmdir(made)
+        except OSError:
+            pass  # not empty, or not there: it is not this process's to remove
+
+    if not observations:
         print("[halley-shim] no observations captured — skipping fixture write.")
         return
+
+    # One run, whichever process made each call. A span id was the call's number in its own
+    # process; `write_fixture` numbers the calls afresh, in their order in the recording.
+    for obs in observations:
+        obs["run_id"] = _run_id
+        del obs["span_id"]
 
     fixtures_dir = os.environ.get("HALLEY_FIXTURES_DIR", "halley/fixtures")
     slug = os.environ.get("HALLEY_FIXTURE_SLUG", f"record-{_run_id[:8]}")
 
     write_fixture(
         slug=slug,
-        observations=_observations,
+        observations=observations,
         fixtures_dir=fixtures_dir,
         run_name=slug,
     )

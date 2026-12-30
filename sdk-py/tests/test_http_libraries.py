@@ -8,6 +8,7 @@ resolver first, so a lookup the guard misses fails the test without leaving the 
 
 import asyncio
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -17,7 +18,7 @@ from unittest.mock import patch
 
 import pytest
 
-from halley_sdk import _http, recorder, replayer
+from halley_sdk import _http, _run_files, recorder, replayer
 from halley_sdk.canonical import canonical_hash
 
 URL = "https://api.openai.com/v1/chat/completions"
@@ -121,7 +122,12 @@ def replay(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def record():
+def record(tmp_path, monkeypatch):
+    # The recording's calls go under the test's own directory, as if this process had made it.
+    calls = str(tmp_path / "calls")
+    _run_files.start_recording(calls)
+    monkeypatch.setenv(recorder.CALLS_VAR, calls)
+    monkeypatch.setenv(recorder.FIRST_VAR, str(os.getpid()))
     with patch("atexit.register"):
         recorder.patch()
     yield
