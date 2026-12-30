@@ -29,6 +29,14 @@ An entry of Halley's names an event by its trajectory's id and its own. Deriving
 not lose an event that an entry names, so the caller says which events are named, and if one
 of them is not among the events `atif` reads from the new file, nothing is put in place.
 
+The staged files are the cassette's own under other names, so an adapter that wrote to one
+would change what is kept. Each staged file's size, modification time and mode are compared
+before and after the adapter's call, and if one differs, or the file is gone, nothing is put
+in place. A change that leaves the three as they were is not seen: a write of the same size
+in the same tick of the file system's clock as the file's last write, or one after which the
+adapter puts the time back. And a change is not undone. The kept file stays as the adapter
+left it, so a later run, which compares that file with itself, does not see the change.
+
 In one events file a trajectory's id is its own. So if the events of two sessions have a
 trajectory id in common, nothing is put in place: `atif` would take the two for one.
 
@@ -45,7 +53,7 @@ import json
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Tuple
+from typing import Any, BinaryIO, Dict, Iterable, Iterator, List, Optional, Tuple
 
 import atif
 from atif.adapters import ConvertOptions
@@ -117,8 +125,8 @@ def derive(writer: Writer, adapter: Any, named: Iterable[EventName] = ()) -> Der
     entries, and reads a correction in place of the entry it corrects.
 
     Raises `DeriveError` if the cassette holds no session's files, if the adapter fails, if
-    what it wrote is not an ATIF events file, if two sessions' events have a trajectory id in
-    common, or if `atif` cannot make the view.
+    what it wrote is not an ATIF events file, if it changed a file it was given, if two
+    sessions' events have a trajectory id in common, or if `atif` cannot make the view.
     Raises `EventsGone`, which is a `DeriveError`, if an event that is `named` is not among
     the events `atif` reads from the new file. The events file and the view the cassette had
     then stay.
@@ -171,16 +179,42 @@ def _convert(adapter: Any, cassette: Cassette, session_id: str, work: Path, find
     versions = stage(cassette, session_id, staged)
     _make_dir(converted.parent)
     options = ConvertOptions(session_id=session_id, adapter_options={VERSIONS: versions})
+    given = {name: _facts(staged / name) for name in _names(staged)}
     try:
         result = adapter.import_path(staged, converted, options=options)
     except Exception as error:
         raise DeriveError(f"the adapter could not turn session {session_id} into events: {error}") from error
+    changed = sorted(name for name, facts in given.items() if _facts(staged / name) != facts)
+    if changed:
+        raise DeriveError(
+            f"the adapter changed {len(changed)} file(s) of session {session_id} that it was given to read: "
+            f"{', '.join(changed)}. A staged file is the kept file under another name, so compare what the "
+            "cassette keeps of the session with the harness's own files."
+        )
     if not converted.is_file():
         raise DeriveError(f"the adapter wrote no events for session {session_id}")
     # The adapter made the file by its own means, so with the umask's mode.
     os.chmod(converted, 0o600)
     findings.extend(getattr(result, "findings", ()))
     return converted
+
+
+def _names(directory: Path) -> List[str]:
+    """The name, in `directory`, of each file under it."""
+    return [
+        os.path.relpath(os.path.join(parent, name), directory)
+        for parent, _, names in os.walk(directory)
+        for name in names
+    ]
+
+
+def _facts(file: Path) -> Optional[Tuple[int, int, int]]:
+    """A file's size, modification time and mode, or None if it is not there. A link is not followed."""
+    try:
+        status = os.lstat(file)
+    except OSError:
+        return None
+    return status.st_size, status.st_mtime_ns, status.st_mode
 
 
 def _copy_records(

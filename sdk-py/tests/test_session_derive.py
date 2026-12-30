@@ -258,6 +258,76 @@ def test_a_cassette_that_holds_no_root_session_is_derived_from_the_sessions_it_h
     assert _derive(held).events.read_bytes() == b"".join(_lines(_records(AFTER, PROMPT)))
 
 
+def _appends(staged):
+    with open(staged, "ab") as file:
+        file.write(b"written by the adapter")
+
+
+def _appends_and_puts_the_times_back(staged):
+    before = os.stat(staged)
+    _appends(staged)
+    os.utime(staged, ns=(before.st_atime_ns, before.st_mtime_ns))
+
+
+def _empties(staged):
+    open(staged, "wb").close()
+
+
+def _sets_the_mode(staged):
+    os.chmod(staged, 0o644)
+
+
+def _sets_the_time(staged):
+    os.utime(staged, ns=(1, 1))
+
+
+def _replaces(staged):
+    staged.with_name("new").write_bytes(b"another file under the staged name")
+    os.replace(staged.with_name("new"), staged)
+
+
+@pytest.mark.parametrize(
+    "change", [_appends, _appends_and_puts_the_times_back, _empties, _sets_the_mode, _sets_the_time, _replaces, os.unlink]
+)
+@pytest.mark.parametrize("name", ["log.jsonl", "title.json", "notes/today.md"])
+def test_an_adapter_that_changes_a_file_it_was_given_stops_deriving(tmp_path, held, record, change, name):
+    record(PROMPT)
+    title = tmp_path / "harness" / "title"
+    title.write_bytes(b'{"title": "a session"}')
+    notes = tmp_path / "harness" / "notes"
+    notes.write_bytes(b"a file in a directory of the session's\n")
+    with held.writing() as writer:
+        writer.add_rewritten(ROOT, "title.json", title)
+        writer.add_growing(ROOT, "notes/today.md", notes)
+    last = _derive(held)
+    last = (last.events.read_bytes(), last.view.read_bytes())
+
+    class Changing(MadeUp):
+        def import_path(self, source, destination, *, options=None):
+            result = super().import_path(source, destination, options=options)
+            change(source / name)
+            return result
+
+    with pytest.raises(DeriveError, match=f"changed 1 file\\(s\\) of session {ROOT} that it was given to read: {name}\\."):
+        _derive(held, Changing())
+    assert ((held.directory / EVENTS).read_bytes(), (held.directory / VIEW).read_bytes()) == last
+    assert _entries(held.directory) == DERIVED
+
+
+def test_an_adapter_may_make_files_of_its_own_beside_the_ones_it_was_given(held, record):
+    record(PROMPT)
+
+    class Caching(MadeUp):
+        def import_path(self, source, destination, *, options=None):
+            (source / "cache").mkdir()
+            (source / "cache" / "index").write_bytes(b"the adapter's own")
+            os.chmod(source / "cache", 0o500)
+            return super().import_path(source, destination, options=options)
+
+    assert _steps(_derive(held, Caching()).view) == [(ROOT, "user", "hello")]
+    assert _entries(held.directory) == DERIVED
+
+
 class OneTrajectoryId(MadeUp):
     """An adapter that gives the trajectory of every session the same id."""
 
