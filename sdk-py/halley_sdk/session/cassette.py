@@ -183,6 +183,20 @@ def _sha256_of(file: Path) -> str:
     return digest.hexdigest()
 
 
+def _plain_files(top: Path) -> Iterator[Path]:
+    """Each plain file under `top`, at any depth. A link is passed over, and so is what it leads to.
+
+    That holds for `top` too, and for the directory it is in: if either is a link, there is no file.
+    """
+    if top.is_symlink() or top.parent.is_symlink():
+        return
+    for directory, _, names in os.walk(top):
+        for name in names:
+            path = Path(directory, name)
+            if path.is_file() and not path.is_symlink():
+                yield path
+
+
 def _pause() -> None:
     """Wait between two readings of a file, for a harness that is writing it to get on."""
     sleep(_PAUSE)
@@ -289,6 +303,29 @@ class Cassette:
             if path.is_file() and not path.is_symlink()
         ]
         return [path for _, path in sorted((int(match.group(1)), path) for match, path in numbered if match)]
+
+    def sessions(self) -> List[str]:
+        """The ids of the sessions the cassette holds files of, in the order of the ids."""
+        raw = self.directory / "raw"
+        if not raw.is_dir():
+            return []
+        return sorted(
+            path.name for path in raw.iterdir() if _ID.fullmatch(path.name) and path.is_dir() and not path.is_symlink()
+        )
+
+    def growing_names(self, session_id: str) -> List[str]:
+        """The names of a session's files that only grow, each as `growing` takes it, in order."""
+        top = self.directory / "raw" / _session_id(session_id) / "grows"
+        return sorted(str(PurePosixPath(*path.relative_to(top).parts)) for path in _plain_files(top))
+
+    def rewritten_names(self, session_id: str) -> List[str]:
+        """The names of a session's files that the harness rewrites, each as `versions` takes it, in order.
+
+        A file is listed once it has a version.
+        """
+        top = self.directory / "raw" / _session_id(session_id) / "rewritten"
+        named = {path.parent for path in _plain_files(top) if _VERSION.fullmatch(path.name) and path.parent != top}
+        return sorted(str(PurePosixPath(*directory.relative_to(top).parts)) for directory in named)
 
     @contextlib.contextmanager
     def writing(self) -> Iterator["Writer"]:

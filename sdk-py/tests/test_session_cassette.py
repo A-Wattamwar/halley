@@ -893,3 +893,124 @@ def test_the_pause_is_a_wait(monkeypatch):
     monkeypatch.setattr(cassette, "sleep", waits.append)
     cassette._pause()
     assert waits == [0.25]
+
+
+# ── What a cassette holds ─────────────────────────────────────────────────
+
+
+def _beside(log):
+    """A file the harness writes anew, beside its log."""
+    settings = log.with_name("settings.json")
+    settings.write_bytes(SETTINGS_1)
+    return settings
+
+
+def test_a_cassette_that_holds_nothing_lists_nothing(tmp_path):
+    held = Cassette(tmp_path / "sessions", ROOT)
+    assert (held.sessions(), held.growing_names(ROOT), held.rewritten_names(ROOT)) == ([], [], [])
+    _make(tmp_path / "sessions")
+    assert (held.sessions(), held.growing_names(ROOT), held.rewritten_names(ROOT)) == ([], [], [])
+
+
+def test_the_sessions_a_cassette_holds_files_of_are_listed_in_the_order_of_their_ids(tmp_path, log):
+    _keep(tmp_path, _beside(log), session_id=FORK)
+    _add(tmp_path, log)
+    assert Cassette(tmp_path / "sessions", ROOT).sessions() == [ROOT, FORK]
+    # A directory gives its entries in an order of its own. With eight sessions, that order
+    # is the order of the ids once in 40,320 times.
+    more = ["c3", "a1", "f6", "b2", "e5", "d4"]
+    for session_id in more:
+        _add(tmp_path, log, session_id=session_id)
+    assert Cassette(tmp_path / "sessions", ROOT).sessions() == sorted([ROOT, FORK] + more)
+
+
+def test_what_is_under_raw_and_is_not_a_session_s_directory_is_not_listed(tmp_path, log):
+    _add(tmp_path, log)
+    raw = tmp_path / "sessions" / ROOT / "raw"
+    (raw / "notes").write_bytes(b"")
+    (raw / ".hidden").mkdir()
+    (raw / "linked").symlink_to(raw / ROOT)
+    assert Cassette(tmp_path / "sessions", ROOT).sessions() == [ROOT]
+
+
+def test_the_files_of_a_session_are_listed_by_kind_under_the_names_they_were_added_by(tmp_path, log):
+    settings = _beside(log)
+    for name in ("log.jsonl", "runs/2/log.jsonl", "runs/1/log.jsonl", ".hidden"):
+        _add(tmp_path, log, name=name)
+    for name in ("state/settings.json", "settings.json"):
+        _keep(tmp_path, settings, name=name)
+    _add(tmp_path, log, name="other.jsonl", session_id=FORK)
+    held = Cassette(tmp_path / "sessions", ROOT)
+    assert held.growing_names(ROOT) == [".hidden", "log.jsonl", "runs/1/log.jsonl", "runs/2/log.jsonl"]
+    assert held.rewritten_names(ROOT) == ["settings.json", "state/settings.json"]
+    assert (held.growing_names(FORK), held.rewritten_names(FORK)) == (["other.jsonl"], [])
+    for name in held.growing_names(ROOT):
+        assert held.growing(ROOT, name).read_bytes() == TURN_1
+    for name in held.rewritten_names(ROOT):
+        assert [path.read_bytes() for path in held.versions(ROOT, name)] == [SETTINGS_1]
+
+
+def test_a_rewritten_file_is_listed_once_however_many_versions_it_has(tmp_path, settings):
+    _keep(tmp_path, settings)
+    settings.write_bytes(SETTINGS_2)
+    _keep(tmp_path, settings)
+    assert Cassette(tmp_path / "sessions", ROOT).rewritten_names(ROOT) == ["settings.json"]
+
+
+def test_a_rewritten_file_with_no_version_is_not_listed(tmp_path, settings):
+    _keep(tmp_path, settings)
+    held = Cassette(tmp_path / "sessions", ROOT)
+    top = held.rewritten(ROOT, "settings.json").parent
+    (top / "empty.json").mkdir()
+    (top / "stray.json").mkdir()
+    (top / "stray.json" / "notes").write_bytes(b"")
+    (top / f"000001-{SHA_1}").write_bytes(SETTINGS_1)
+    assert held.rewritten_names(ROOT) == ["settings.json"]
+
+
+def test_a_link_among_a_session_s_files_is_not_listed_and_not_followed(tmp_path, log):
+    _add(tmp_path, log)
+    _keep(tmp_path, _beside(log))
+    held = Cassette(tmp_path / "sessions", ROOT)
+    outside = tmp_path / "outside"
+    (outside / "inner").mkdir(parents=True)
+    (outside / "file").write_bytes(b"not the session's")
+    (outside / "inner" / f"000001-{SHA_1}").write_bytes(SETTINGS_1)
+    grows, rewritten = held.growing(ROOT, "log.jsonl").parent, held.rewritten(ROOT, "settings.json").parent
+    (grows / "linked.jsonl").symlink_to(outside / "file")
+    (grows / "linked").symlink_to(outside)
+    (rewritten / "linked").symlink_to(outside)
+    (rewritten / "settings.json" / f"000002-{SHA_2}").symlink_to(outside / "file")
+    assert held.growing_names(ROOT) == ["log.jsonl"]
+    assert held.rewritten_names(ROOT) == ["settings.json"]
+
+
+@pytest.mark.parametrize("linked", ["grows", "rewritten", "the session's directory"])
+def test_a_link_where_a_directory_of_a_session_s_files_would_be_lists_nothing(tmp_path, log, linked):
+    _add(tmp_path, log)
+    _keep(tmp_path, _beside(log))
+    held = Cassette(tmp_path / "sessions", ROOT)
+    session = held.growing(ROOT, "log.jsonl").parent.parent
+    # Outside the cassette: a directory laid out as a session's is, with files of its own.
+    outside = tmp_path / "outside"
+    (outside / "grows").mkdir(parents=True)
+    (outside / "grows" / "theirs.jsonl").write_bytes(b"not the session's")
+    (outside / "rewritten" / "theirs.json").mkdir(parents=True)
+    (outside / "rewritten" / "theirs.json" / f"000001-{SHA_1}").write_bytes(SETTINGS_1)
+    if linked == "the session's directory":
+        (session.parent / FORK).symlink_to(outside)
+        assert (held.growing_names(FORK), held.rewritten_names(FORK)) == ([], [])
+    else:
+        (session / linked).rename(session / "moved")
+        (session / linked).symlink_to(outside / linked)
+        listed = {"grows": held.growing_names, "rewritten": held.rewritten_names}[linked]
+        assert listed(ROOT) == []
+    assert (outside / "grows" / "theirs.jsonl").stat().st_nlink == 1
+
+
+def test_a_session_id_that_is_not_plain_is_refused_for_a_listing_too(tmp_path):
+    held = Cassette(tmp_path / "sessions", ROOT)
+    with pytest.raises(CassetteError):
+        held.growing_names("../" + ROOT)
+    with pytest.raises(CassetteError):
+        held.rewritten_names("../" + ROOT)
