@@ -222,6 +222,8 @@ A recording holds everything typed or read in the session, credentials included.
 
 - Cassettes are written outside any repository, under `~/.halley/sessions/` or the directory
   named by `HALLEY_SESSIONS_DIR`.
+- A cassette's directories are made with mode 700 and its files with 600, whatever the umask
+  is, so only the user who recorded can read them.
 - Nothing is uploaded.
 - To remove what a recording holds, delete its cassette. That removes the session and every
   fork recorded in it; a fork that got a cassette of its own has to be deleted too. The
