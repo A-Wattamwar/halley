@@ -21,6 +21,10 @@ later run derives. Such an error comes out as the `OSError` it is.
 `atif` reads an events file with limits of its own: by default 16 MiB a line and 512 MiB a
 file. A cassette whose events pass one cannot be derived until the limit is raised.
 
+An event made from a file the harness rewrites names the file and the version, by its number
+and its digest. The staged directory holds only the newest version, under the file's own
+name, so the adapter is told which version that is.
+
 An entry of Halley's names an event by its trajectory's id and its own. Deriving anew must
 not lose an event that an entry names, so the caller says which events are named, and if one
 of them is not among the events `atif` reads from the new file, nothing is put in place.
@@ -48,6 +52,11 @@ from .stage import stage
 
 EVENTS = "session.atif-e.jsonl"
 VIEW = "session.atif.jsonl"
+
+# The key of `ConvertOptions.adapter_options` under which an adapter finds the versions staged:
+# for each file of the session that the harness rewrites, by the file's name, the `number` and
+# the `sha256` of the version it is given to read.
+VERSIONS = "halley.versions"
 
 
 class DeriveError(CassetteError):
@@ -98,7 +107,8 @@ def derive(writer: Writer, adapter: Any, named: Iterable[EventName] = ()) -> Der
     `import_path(source, destination, *, options)`. It is called once for each session, with
     the staged directory, a file to write the session's events to, and the session's id in
     `options.session_id`. The staged directory is named by the session's id. Its files are
-    the cassette's own under other names, so the adapter must not write to them.
+    the cassette's own under other names, so the adapter must not write to them. Which
+    version of each rewritten file is staged is in `options.adapter_options[VERSIONS]`.
 
     `named` are the events that Halley's entries name. The caller reads them from the
     entries, and reads a correction in place of the entry it corrects.
@@ -153,10 +163,11 @@ def _convert(adapter: Any, cassette: Cassette, session_id: str, work: Path, find
     """Have the adapter turn one session's files into events, in a file of `work`. Returns the file."""
     staged = work / "staged" / session_id
     converted = work / "converted" / f"{session_id}.atif-e.jsonl"
-    stage(cassette, session_id, staged)
+    versions = stage(cassette, session_id, staged)
     _make_dir(converted.parent)
+    options = ConvertOptions(session_id=session_id, adapter_options={VERSIONS: versions})
     try:
-        result = adapter.import_path(staged, converted, options=ConvertOptions(session_id=session_id))
+        result = adapter.import_path(staged, converted, options=options)
     except Exception as error:
         raise DeriveError(f"the adapter could not turn session {session_id} into events: {error}") from error
     if not converted.is_file():

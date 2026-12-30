@@ -5,6 +5,7 @@ is an ATIF event written by hand, and its adapter is in this file. No harness is
 recorded session is read.
 """
 
+import hashlib
 import io
 import json
 import os
@@ -21,7 +22,7 @@ from atif.findings import Finding, Severity
 from halley_sdk.session import cassette
 from halley_sdk.session import derive as derive_module
 from halley_sdk.session.cassette import Cassette
-from halley_sdk.session.derive import EVENTS, VIEW, Derived, DeriveError, EventName, EventsGone, derive
+from halley_sdk.session.derive import EVENTS, VERSIONS, VIEW, Derived, DeriveError, EventName, EventsGone, derive
 
 ROOT = "0b7f6a52-1c3e-4d8a-9f60-2e5d7c8b9a10"
 # Two more sessions of the cassette: one whose id sorts before the root's, one after.
@@ -717,3 +718,86 @@ def test_a_record_that_is_not_an_event_does_not_hold_an_event_named(held, record
     with pytest.raises(EventsGone) as raised:
         _derive(held, Noting(), named=[EventName(ROOT, "note-1")])
     assert raised.value.names == (EventName(ROOT, "note-1"),)
+
+
+# ── A file the harness rewrites ───────────────────────────────────────────
+
+TITLE_1 = b'{"title": "a session"}\n'
+TITLE_2 = b'{"title": "a session about retries"}\n'
+
+
+@pytest.fixture
+def retitle(tmp_path, held, record):
+    """Bring the made-up harness's `title.json`, which it writes anew, into the cassette as it now is."""
+
+    def retitle(title: bytes, session_id: str = ROOT) -> None:
+        file = tmp_path / "harness" / f"{session_id}.title"
+        file.write_bytes(title)
+        with held.writing() as writer:
+            writer.add_rewritten(session_id, "title.json", file)
+
+    return retitle
+
+
+class Titled(MadeUp):
+    """The made-up adapter, reading the title too. The event it makes of the file names the version read."""
+
+    def import_path(self, source, destination, *, options=None):
+        super().import_path(source, destination, options=options)
+        records = _records(options.session_id, (source / "log.jsonl").read_bytes())
+        version = options.adapter_options[VERSIONS]["title.json"]
+        records[1]["event"]["trajectory"].update(
+            title=json.loads((source / "title.json").read_bytes())["title"],
+            extensions={
+                "org.example.made-up": {
+                    "file": "title.json",
+                    "version": version["number"],
+                    "digest": f"urn:sha256:{version['sha256']}",
+                }
+            },
+        )
+        atif.write_raw_records(records, destination)
+        return ConvertResult()
+
+
+def test_the_adapter_is_told_which_version_of_a_rewritten_file_it_is_given(held, record, retitle):
+    record(PROMPT)
+    retitle(TITLE_1)
+    retitle(TITLE_2)
+    adapter = MadeUp()
+    _derive(held, adapter)
+    [(_, files, options)] = adapter.calls
+    assert files == {"log.jsonl": PROMPT, "title.json": TITLE_2}
+    assert VERSIONS == "halley.versions"
+    assert options.adapter_options == {
+        "halley.versions": {"title.json": {"number": 2, "sha256": hashlib.sha256(TITLE_2).hexdigest()}}
+    }
+
+
+def test_each_session_s_adapter_call_is_told_of_its_own_files(held, record, retitle):
+    record(PROMPT)
+    record(PROMPT_2, session_id=AFTER)
+    retitle(TITLE_1, session_id=AFTER)
+    adapter = MadeUp()
+    _derive(held, adapter)
+    assert [(options.session_id, options.adapter_options) for _, _, options in adapter.calls] == [
+        (ROOT, {"halley.versions": {}}),
+        (AFTER, {"halley.versions": {"title.json": {"number": 1, "sha256": hashlib.sha256(TITLE_1).hexdigest()}}}),
+    ]
+
+
+def test_an_event_made_from_a_rewritten_file_can_name_the_file_the_version_s_number_and_its_digest(held, record, retitle):
+    record(PROMPT)
+    retitle(TITLE_1)
+    retitle(TITLE_2)
+    retitle(TITLE_1)
+    derived = _derive(held, Titled())
+    opened = json.loads(derived.events.read_bytes().splitlines()[1])["event"]
+    assert opened["trajectory"]["title"] == "a session"
+    # The file changed back to what it was: the digest is the first version's, the number is not.
+    assert opened["trajectory"]["extensions"]["org.example.made-up"] == {
+        "file": "title.json",
+        "version": 3,
+        "digest": f"urn:sha256:{hashlib.sha256(TITLE_1).hexdigest()}",
+    }
+    assert atif.validate(derived.events) == [] and atif.validate(derived.view) == []
