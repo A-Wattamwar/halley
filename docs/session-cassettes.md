@@ -85,11 +85,19 @@ inside a turn.
 Recording is meant to run from a harness hook at the end of each turn, so it does not depend on
 anyone remembering, and so every turn has the memory it ended with.
 
-## Adapters
+## Harness support
 
-One adapter per harness turns its log into ATIF events. The `atif` package has adapters for
-Claude Code, Codex CLI and Cursor. Halley writes the one for Kiro CLI, as an `atif` adapter
-plugin so it can be offered upstream.
+The session commands are the same for every harness. What differs by harness lives in a plugin:
+a separate Python package that Halley finds once it is installed. A plugin gives three things.
+
+- **An adapter** that turns the harness's log into ATIF events. It is an adapter for the `atif`
+  package, so it also works with that package on its own. The `atif` package ships adapters for
+  other harnesses, among them Claude Code, Codex CLI and Cursor.
+- **The memory files** to snapshot: the files the harness loaded into the agent.
+- **A launcher** that starts a session from a fork point.
+
+The first plugin is for Kiro CLI. It is a separate, private package and is not in this
+repository.
 
 ## Play is not replay
 
@@ -103,11 +111,10 @@ earlier point, fork.
 A fork is recorded as a new trajectory that names its parent and the event it left from. The
 parent is not changed.
 
-Starting the forked session is the harness's job and differs by harness. On Kiro CLI, Halley
-writes a copy of the session, cut at the chosen point, into Kiro's session store under a new
-id, and Kiro resumes it. The memory files are restored from the snapshot at that point. Kiro
-does not document that store, so this can break with a Kiro release; the cassette itself does
-not depend on it.
+Starting the forked session differs by harness, so it is the work of the plugin's launcher.
+Halley gives it the conversation up to the fork point and the memory files of the snapshot, and
+it starts the harness from them. A launcher can break when its harness changes; the cassette
+does not depend on it.
 
 ## What a session cassette does not hold
 
@@ -132,12 +139,11 @@ package; the record/replay shim keeps working on Python 3.10.
 
 ## Build order
 
-One pull request each, stacked:
+One pull request each, stacked. The Kiro CLI plugin is built beside them, in its own package.
 
 1. This page.
-2. The Kiro CLI adapter: log to ATIF events, with hand-written fixtures.
-3. `record`: the cassette directory, blobs, the view.
-4. `play`.
-5. `savepoint`, and memory snapshots at a savepoint and at each `record`.
-6. `fork`, with the Kiro CLI launcher.
-7. The hook that records at the end of each turn.
+2. `record`: the cassette directory, blobs, the view, and how a plugin is found.
+3. `play`.
+4. `savepoint`, and memory snapshots at a savepoint and at each `record`.
+5. `fork`.
+6. The hook that records at the end of each turn.
