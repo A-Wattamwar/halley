@@ -9,7 +9,8 @@ Pure mode (default):
   via ordinal per-key cursor. HIT → synthetic response, no network call.
   MISS → sys.exit(78) with a clear error. $0 cost guaranteed.
   Any other request to a provider host through a patched client is a MISS
-  too.
+  too. Name resolution of a provider host is refused, so a request from a
+  library the shim does not patch fails before it connects.
 
 Hybrid mode (HALLEY_HYBRID=1 or HALLEY_MODE=hybrid):
   HIT → served from cassette ($0).
@@ -22,6 +23,7 @@ Both modes write served entries to HALLEY_SERVED_JSON for invariant evaluation.
 import atexit
 import json
 import os
+import socket
 import sys
 import time
 from collections import defaultdict
@@ -109,6 +111,8 @@ class Cassette:
 # ── Module-level state ────────────────────────────────────────────────────
 
 _originals: _http.Originals = {}
+_original_getaddrinfo: Any = None
+_blocked: list[str] = []        # provider hosts pure mode refused to resolve
 _cassette: Cassette | None = None
 _mode: str = "pure"  # "pure" or "hybrid"
 _served: list[dict] = []        # all served entries (hits + live misses)
@@ -335,12 +339,33 @@ def _after_live(live: dict, live_response: Any) -> None:
     _call_index += 1
 
 
+# ── Name resolution guard (pure mode) ─────────────────────────────────────
+
+def _guarded_getaddrinfo(host: Any, *args, **kwargs) -> Any:
+    """Refuse to resolve a provider host.
+
+    In pure mode a patched client never sends to a provider host: it answers from the
+    cassette or the run ends as a miss. A lookup of that host therefore comes from an HTTP
+    library the shim does not patch.
+    """
+    if _is_provider_host(host):
+        name = host.decode("ascii", "replace") if isinstance(host, bytes) else host
+        _blocked.append(name)
+        raise socket.gaierror(
+            socket.EAI_FAIL,
+            f"halley pure replay refused to resolve {name}: "
+            f"the request did not pass through a patched HTTP client",
+        )
+    return _original_getaddrinfo(host, *args, **kwargs)
+
+
 # ── Patch / unpatch ──────────────────────────────────────────────────────
 
 def patch(cassette_path: str, mode: str = "pure") -> None:
     """Activate REPLAY mode (pure or hybrid) with the given cassette."""
     global _originals, _cassette, _mode, _call_index, _patched
     global _served, _live_calls, _miss_errors, _written, _irreversible_tools
+    global _original_getaddrinfo, _blocked
 
     if _patched:
         return
@@ -348,6 +373,10 @@ def patch(cassette_path: str, mode: str = "pure") -> None:
     _cassette = Cassette(cassette_path)
     _mode = mode
     _originals = _http.patch_send(_replay_send, _replay_send_async)
+    _blocked = []
+    if mode == "pure":
+        _original_getaddrinfo = socket.getaddrinfo
+        socket.getaddrinfo = _guarded_getaddrinfo
     _call_index = 0
     _served = []
     _live_calls = []
@@ -381,10 +410,13 @@ def patch(cassette_path: str, mode: str = "pure") -> None:
 
 def unpatch() -> None:
     """Deactivate REPLAY mode."""
-    global _patched
+    global _patched, _original_getaddrinfo
     if not _patched:
         return
     _http.restore_send(_originals)
+    if _original_getaddrinfo is not None:
+        socket.getaddrinfo = _original_getaddrinfo
+        _original_getaddrinfo = None
     _patched = False
 
 
@@ -421,6 +453,13 @@ def _write_served() -> None:
         print(
             f"[halley-shim] hybrid live-call cost: ${total_live_cost:.6f} "
             f"({live} call(s))",
+            flush=True,
+        )
+    if _blocked:
+        print(
+            f"[halley-shim] refused {len(_blocked)} name lookup(s) for "
+            f"{', '.join(sorted(set(_blocked)))}: a request to the provider did not pass "
+            f"through a patched HTTP client ({_http.patched_names(_originals)}). Nothing was sent.",
             flush=True,
         )
 

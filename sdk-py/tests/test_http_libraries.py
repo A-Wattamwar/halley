@@ -2,11 +2,13 @@
 no request reach a provider host.
 
 No test can reach a provider. Clients get a mock transport, which fails the test when a
-request should have been answered from the cassette.
+request should have been answered from the cassette. The name-lookup tests replace the system
+resolver first, so a lookup the guard misses fails the test without leaving the machine.
 """
 
 import asyncio
 import json
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -314,12 +316,88 @@ def test_a_response_from_outside_the_libraries_does_not_break_recording(record):
     assert _recorded() == [(REQUEST, None)]
 
 
+# ── Name resolution guard ────────────────────────────────────────────────
+
+
+@pytest.fixture
+def no_system_resolver(monkeypatch):
+    """Fail the test if a name lookup gets past the guard."""
+    def system_resolver(*args, **kwargs):
+        raise AssertionError(f"the lookup of {args[0]} reached the system resolver")
+
+    monkeypatch.setattr(socket, "getaddrinfo", system_resolver)
+
+
+def test_pure_mode_refuses_to_resolve_a_provider_host(no_system_resolver, replay, capsys):
+    replay()
+
+    with pytest.raises(socket.gaierror, match="refused to resolve api.openai.com"):
+        socket.getaddrinfo("api.openai.com", 443)
+    with pytest.raises(socket.gaierror, match="refused to resolve api.openai.com"):
+        socket.getaddrinfo(b"api.openai.com", 443)
+
+    replayer._write_served()
+    assert "refused 2 name lookup(s) for api.openai.com" in capsys.readouterr().out
+
+
+def test_other_hosts_resolve_through_the_original(replay):
+    replay()
+
+    with patch.object(replayer, "_original_getaddrinfo", return_value="resolved") as original:
+        assert socket.getaddrinfo("openaipublic.blob.core.windows.net", 443) == "resolved"
+
+    original.assert_called_once_with("openaipublic.blob.core.windows.net", 443)
+
+
+def test_resolution_guard_is_pure_only_and_removed(replay):
+    original = socket.getaddrinfo
+
+    replay("hybrid")
+    assert socket.getaddrinfo is original
+    replayer.unpatch()
+
+    replay("pure")
+    assert socket.getaddrinfo is not original
+    replayer.unpatch()
+    assert socket.getaddrinfo is original
+
+
+def test_the_guard_is_installed_when_no_library_can_be_patched(replay, capsys):
+    with patch.object(_http, "LIBRARIES", ("not_installed_a", "not_installed_b")):
+        replay()
+
+    assert replayer._originals == {}
+    assert socket.getaddrinfo is replayer._guarded_getaddrinfo
+    assert "none of not_installed_a, not_installed_b is installed" in capsys.readouterr().out
+
+
 # ── Real processes ───────────────────────────────────────────────────────
 
 
 def _run(script: str, **env: str) -> subprocess.CompletedProcess:
     env = {"PATH": "", "PYTHONPATH": str(Path(__file__).resolve().parents[1]), **env}
     return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
+
+
+def test_a_library_the_shim_does_not_patch_is_stopped_in_pure_mode(tmp_path):
+    """urllib is not patched. The system resolver is replaced first, so no lookup is made."""
+    done = _run(
+        "import socket\n"
+        "def system_resolver(*args, **kwargs):\n"
+        "    raise socket.gaierror('the lookup reached the system resolver')\n"
+        "socket.getaddrinfo = system_resolver\n"
+        "import halley_sdk.auto\n"
+        "import urllib.request, urllib.error\n"
+        "try:\n"
+        "    urllib.request.urlopen('https://api.openai.com/v1/chat/completions', data=b'{}', timeout=5)\n"
+        "except urllib.error.URLError as error:\n"
+        "    print('agent saw:', error.reason)\n",
+        HALLEY_REPLAY=_fixture(tmp_path),
+    )
+
+    assert "agent saw:" in done.stdout
+    assert "halley pure replay refused to resolve api.openai.com" in done.stdout
+    assert "refused 1 name lookup(s) for api.openai.com" in done.stdout
 
 
 def test_a_pure_miss_exits_78_in_a_real_process(tmp_path):
