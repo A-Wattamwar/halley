@@ -1,0 +1,257 @@
+"""The shim sees calls made through either HTTP library, sync or async.
+
+No test can reach a provider. Clients get a mock transport, which fails the test when a
+request should have been answered from the cassette.
+"""
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+
+from halley_sdk import _http, recorder, replayer
+from halley_sdk.canonical import canonical_hash
+
+URL = "https://api.openai.com/v1/chat/completions"
+REQUEST = {"model": "gpt-4o-mini", "messages": [{"role": "user", "content": "hi"}]}
+RECORDED = {"choices": [{"message": {"role": "assistant", "content": "hello"}}]}
+CHUNKS = [b"data: {}\n\n", b"data: [DONE]\n\n"]
+
+libraries = pytest.mark.parametrize("name", ["httpx", "httpx2"])
+clients = pytest.mark.parametrize("kind", [_http.SYNC, _http.ASYNC])
+
+
+def _fixture(tmp_path: Path, observations: int = 1) -> str:
+    """A v1 fixture holding `observations` copies of REQUEST -> RECORDED."""
+    slug = "one-call"
+    bodies = tmp_path / slug / "bodies"
+    bodies.mkdir(parents=True, exist_ok=True)
+    refs = {}
+    for key, body in (("input_body_ref", REQUEST), ("output_body_ref", RECORDED)):
+        refs[key] = f"bodies/sha256-{canonical_hash(body)}.json"
+        (tmp_path / slug / refs[key]).write_text(json.dumps(body))
+    fixture = {
+        "fixture_format_version": 1,
+        "observations": [
+            {"index": i, "operation": "chat", "match_key": canonical_hash(REQUEST), **refs}
+            for i in range(observations)
+        ],
+        "invariants": {},
+    }
+    path = tmp_path / f"{slug}.json"
+    path.write_text(json.dumps(fixture))
+    return str(path)
+
+
+def _network_reached(request):
+    raise AssertionError(f"the shim let {request.url} through to the transport")
+
+
+def _answers(lib, **response):
+    """A transport that answers every request with the given response."""
+    return lib.MockTransport(lambda request: lib.Response(200, **response))
+
+
+def _call(lib, kind, transport, method="POST", url=URL, **request):
+    """Send one request through a real client of the given kind; return the response."""
+    if method == "POST" and not request:
+        request = {"json": REQUEST}
+    if kind == _http.SYNC:
+        with lib.Client(transport=transport) as client:
+            return client.request(method, url, **request)
+
+    async def run():
+        async with lib.AsyncClient(transport=transport) as client:
+            return await client.request(method, url, **request)
+
+    return asyncio.run(run())
+
+
+def _stream(lib, kind):
+    """POST with a streamed response, as `stream=True` gives; return the bytes the caller reads."""
+    if kind == _http.SYNC:
+        with lib.Client(transport=_answers(lib, content=iter(CHUNKS))) as client:
+            with client.stream("POST", URL, json=REQUEST) as response:
+                return b"".join(response.iter_bytes())
+
+    async def chunks():
+        for chunk in CHUNKS:
+            yield chunk
+
+    async def run():
+        async with lib.AsyncClient(transport=_answers(lib, content=chunks())) as client:
+            async with client.stream("POST", URL, json=REQUEST) as response:
+                return b"".join([chunk async for chunk in response.aiter_bytes()])
+
+    return asyncio.run(run())
+
+
+def _spy(lib, kind, calls: list):
+    """A stand-in for a library's original send that notes the call and answers RECORDED."""
+    def send(self, request, **kwargs):
+        calls.append(type(self).__name__)
+        return lib.Response(200, json=RECORDED, request=request)
+
+    async def send_async(self, request, **kwargs):
+        return send(self, request, **kwargs)
+
+    return send if kind == _http.SYNC else send_async
+
+
+@pytest.fixture
+def replay(tmp_path, monkeypatch):
+    """Start a replay of the one-call fixture in the given mode; stop it afterwards."""
+    for variable in ("HALLEY_SERVED_JSON", "HALLEY_COST_JSON"):
+        monkeypatch.delenv(variable, raising=False)
+
+    def start(mode: str = "pure", observations: int = 1) -> None:
+        with patch("atexit.register"):
+            replayer.patch(_fixture(tmp_path, observations), mode=mode)
+
+    yield start
+    replayer.unpatch()
+
+
+@pytest.fixture
+def record():
+    with patch("atexit.register"):
+        recorder.patch()
+    yield
+    recorder.unpatch()
+    recorder._observations.clear()
+
+
+def _recorded() -> list:
+    return [(o["input_body"], o["output_body"]) for o in recorder._observations]
+
+
+# ── Interception on every client ─────────────────────────────────────────
+
+
+@libraries
+@clients
+def test_replay_serves_a_real_client(name, kind, replay):
+    lib = pytest.importorskip(name)
+    replay()
+
+    response = _call(lib, kind, lib.MockTransport(_network_reached))
+
+    assert isinstance(response, lib.Response)
+    assert response.json() == RECORDED
+    assert [entry["source"] for entry in replayer.get_served()] == ["cassette"]
+
+
+@libraries
+@clients
+def test_record_captures_a_real_client(name, kind, record):
+    lib = pytest.importorskip(name)
+
+    _call(lib, kind, _answers(lib, json=RECORDED))
+
+    assert _recorded() == [(REQUEST, RECORDED)]
+
+
+@libraries
+@clients
+def test_hybrid_miss_goes_live_and_is_recorded(name, kind, replay):
+    lib = pytest.importorskip(name)
+    replay("hybrid", observations=0)
+
+    response = _call(lib, kind, _answers(lib, json=RECORDED))
+
+    assert response.json() == RECORDED
+    assert [(e["source"], e["output_body"]) for e in replayer.get_live_calls()] == [("live", RECORDED)]
+
+
+@libraries
+@clients
+def test_a_live_call_uses_the_original_send_of_its_own_library(name, kind, replay):
+    lib = pytest.importorskip(name)
+    replay("hybrid", observations=0)
+    calls = []
+
+    with patch.dict(replayer._originals, {(name, kind): _spy(lib, kind, calls)}):
+        response = _call(lib, kind, lib.MockTransport(_network_reached))
+
+    assert calls == [kind]
+    assert response.json() == RECORDED
+
+
+@libraries
+@clients
+def test_a_recorded_call_uses_the_original_send_of_its_own_library(name, kind, record):
+    lib = pytest.importorskip(name)
+    calls = []
+
+    with patch.dict(recorder._originals, {(name, kind): _spy(lib, kind, calls)}):
+        _call(lib, kind, lib.MockTransport(_network_reached))
+
+    assert calls == [kind]
+    assert _recorded() == [(REQUEST, RECORDED)]
+
+
+@libraries
+def test_send_is_restored(name):
+    lib = pytest.importorskip(name)
+    before = (lib.Client.send, lib.AsyncClient.send)
+
+    originals = _http.patch_send(lambda *a, **k: None, lambda *a, **k: None)
+    assert lib.Client.send is not before[0]
+    assert lib.AsyncClient.send is not before[1]
+    _http.restore_send(originals)
+
+    assert (lib.Client.send, lib.AsyncClient.send) == before
+
+
+@libraries
+def test_a_request_subclass_resolves_to_its_library(name):
+    lib = pytest.importorskip(name)
+
+    class TracedRequest(lib.Request):
+        pass
+
+    assert _http.library_of(TracedRequest("GET", URL)) == name
+
+
+# ── Requests the cassette cannot answer ──────────────────────────────────
+
+
+@libraries
+@clients
+def test_record_forwards_a_streamed_response_uncaptured(name, kind, record):
+    lib = pytest.importorskip(name)
+
+    assert _stream(lib, kind) == b"".join(CHUNKS)
+    assert _recorded() == []
+
+
+@libraries
+@clients
+def test_hybrid_miss_leaves_a_streamed_response_to_the_caller(name, kind, replay):
+    lib = pytest.importorskip(name)
+    replay("hybrid", observations=0)
+
+    assert _stream(lib, kind) == b"".join(CHUNKS)
+    assert [e["output_body"] for e in replayer.get_live_calls()] == [{}]
+
+
+@libraries
+def test_record_forwards_a_multipart_request_uncaptured(name, record):
+    lib = pytest.importorskip(name)
+
+    response = _call(lib, _http.SYNC, _answers(lib, json=RECORDED), files={"file": b"audio"})
+
+    assert response.json() == RECORDED
+    assert _recorded() == []
+
+
+def test_a_response_from_outside_the_libraries_does_not_break_recording(record):
+    """Another tool may replace `send` too and hand back its own response object."""
+    foreign = SimpleNamespace(text="not json")
+
+    recorder._capture(REQUEST, foreign, started_at_ms=0)
+
+    assert _recorded() == [(REQUEST, None)]

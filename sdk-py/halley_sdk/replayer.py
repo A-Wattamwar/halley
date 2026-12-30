@@ -1,7 +1,8 @@
 """
 Halley REPLAY mode shim (pure and hybrid) for the OpenAI Python SDK.
 
-Patches `httpx.Client.send` at the same interception point as RECORD mode.
+Patches `send` on the sync and async clients of httpx and httpx2 (see
+`_http.py`), the same interception point as RECORD mode.
 
 Pure mode (default):
   On each intercepted call, computes D22 match_key, looks up the cassette
@@ -19,13 +20,13 @@ Both modes write served entries to HALLEY_SERVED_JSON for invariant evaluation.
 import atexit
 import json
 import os
+import sys
 import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-import httpx
-
+from halley_sdk import _http
 from halley_sdk.canonical import canonical_hash
 from halley_sdk.schema_inference import compute_span_cost
 
@@ -105,7 +106,7 @@ class Cassette:
 
 # ── Module-level state ────────────────────────────────────────────────────
 
-_original_send: Any = None
+_originals: _http.Originals = {}
 _cassette: Cassette | None = None
 _mode: str = "pure"  # "pure" or "hybrid"
 _served: list[dict] = []        # all served entries (hits + live misses)
@@ -119,7 +120,7 @@ _written: bool = False
 _irreversible_tools: set[str] = set()
 
 
-def _is_openai_post(request: httpx.Request) -> bool:
+def _is_openai_post(request: Any) -> bool:
     url = str(request.url)
     return (
         "api.openai.com" in url
@@ -127,14 +128,8 @@ def _is_openai_post(request: httpx.Request) -> bool:
     ) and request.method == "POST"
 
 
-def _parse_request_body(request: httpx.Request) -> dict | None:
-    try:
-        raw = request.content
-        if raw:
-            return json.loads(raw)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        pass
-    return None
+def _parse_request_body(request: Any) -> dict | None:
+    return _http.read_json(request, "content")
 
 
 def _check_irreversible_tool(request_body: dict) -> None:
@@ -153,22 +148,55 @@ def _check_irreversible_tool(request_body: dict) -> None:
             print(msg, flush=True)
             _miss_errors.append(msg)
             _write_served()
-            import sys
             sys.exit(79)  # EX_DATAERR-adjacent, distinct from pure-miss (78)
 
 
 # ── Interceptor ──────────────────────────────────────────────────────────
 
-def _replay_send(self: httpx.Client, request: httpx.Request, **kwargs) -> httpx.Response:
-    """Intercept httpx requests: serve from cassette (HIT) or handle miss."""
+def _original_send(self: Any, request: Any, **kwargs) -> Any:
+    """Send through the unpatched client of the library the request comes from."""
+    return _originals[(_http.library_of(request), _http.SYNC)](self, request, **kwargs)
+
+
+async def _original_send_async(self: Any, request: Any, **kwargs) -> Any:
+    """The async counterpart of _original_send."""
+    return await _originals[(_http.library_of(request), _http.ASYNC)](self, request, **kwargs)
+
+
+def _replay_send(self: Any, request: Any, **kwargs) -> Any:
+    """Intercept requests: serve from cassette (HIT) or handle miss."""
+    response, live = _before_send(request)
+    if response is not None:
+        return response
+    response = _original_send(self, request, **kwargs)
+    if live is not None:
+        _after_live(live, response)
+    return response
+
+
+async def _replay_send_async(self: Any, request: Any, **kwargs) -> Any:
+    """The async counterpart of _replay_send."""
+    response, live = _before_send(request)
+    if response is not None:
+        return response
+    response = await _original_send_async(self, request, **kwargs)
+    if live is not None:
+        _after_live(live, response)
+    return response
+
+
+def _before_send(request: Any) -> tuple[Any, dict | None]:
+    """Decide what to do with a request before it is sent.
+
+    Returns (response, live). A response is the cassette's answer: return it and send
+    nothing. Otherwise send the request; when `live` is not None it is a hybrid miss,
+    and `_after_live` records the provider's answer. A pure miss exits here.
+    """
     global _call_index
 
-    if not _is_openai_post(request):
-        return _original_send(self, request, **kwargs)
-
-    request_body = _parse_request_body(request)
+    request_body = _parse_request_body(request) if _is_openai_post(request) else None
     if request_body is None:
-        return _original_send(self, request, **kwargs)
+        return None, None
 
     match_key = canonical_hash(request_body)
     obs = _cassette.lookup(match_key) if _cassette else None
@@ -205,12 +233,12 @@ def _replay_send(self: httpx.Client, request: httpx.Request, **kwargs) -> httpx.
         _served.append(served_entry)
         _call_index += 1
 
-        return httpx.Response(
+        return _http.response_class(request)(
             status_code=200,
             headers={"content-type": "application/json"},
             content=response_bytes,
             request=request,
-        )
+        ), None
 
     # ── MISS ──
     if _mode == "pure":
@@ -222,27 +250,35 @@ def _replay_send(self: httpx.Client, request: httpx.Request, **kwargs) -> httpx.
         print(msg, flush=True)
         _miss_errors.append(msg)
         _write_served()
-        import sys
         sys.exit(78)
 
     # ── HYBRID MISS: live call ──
     _check_irreversible_tool(request_body)
 
-    started_at_ms = int(time.time() * 1000)
     print(
         f"[halley-shim] HYBRID MISS #{_call_index}: "
         f"match_key={match_key[:16]}... → live call",
         flush=True,
     )
+    return None, {
+        "request_body": request_body,
+        "match_key": match_key,
+        "started_at_ms": int(time.time() * 1000),
+    }
 
-    live_response = _original_send(self, request, **kwargs)
+
+def _after_live(live: dict, live_response: Any) -> None:
+    """Record the provider's answer to a hybrid miss."""
+    global _call_index
+
+    request_body = live["request_body"]
+    match_key = live["match_key"]
+    started_at_ms = live["started_at_ms"]
     ended_at_ms = int(time.time() * 1000)
 
-    live_body: dict = {}
-    try:
-        live_body = json.loads(live_response.text) if live_response.text else {}
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        pass
+    # A streamed answer cannot be read here without taking it from the caller; it is
+    # recorded with an empty body.
+    live_body: dict = _http.read_json(live_response, "text") or {}
 
     model = request_body.get("model", "")
     usage = live_body.get("usage", {})
@@ -276,14 +312,12 @@ def _replay_send(self: httpx.Client, request: httpx.Request, **kwargs) -> httpx.
     _live_calls.append(live_entry)
     _call_index += 1
 
-    return live_response
-
 
 # ── Patch / unpatch ──────────────────────────────────────────────────────
 
 def patch(cassette_path: str, mode: str = "pure") -> None:
     """Activate REPLAY mode (pure or hybrid) with the given cassette."""
-    global _original_send, _cassette, _mode, _call_index, _patched
+    global _originals, _cassette, _mode, _call_index, _patched
     global _served, _live_calls, _miss_errors, _written, _irreversible_tools
 
     if _patched:
@@ -291,8 +325,7 @@ def patch(cassette_path: str, mode: str = "pure") -> None:
 
     _cassette = Cassette(cassette_path)
     _mode = mode
-    _original_send = httpx.Client.send
-    httpx.Client.send = _replay_send
+    _originals = _http.patch_send(_replay_send, _replay_send_async)
     _call_index = 0
     _served = []
     _live_calls = []
@@ -316,6 +349,12 @@ def patch(cassette_path: str, mode: str = "pure") -> None:
         + ")",
         flush=True,
     )
+    if not _originals:
+        print(
+            f"[halley-shim] none of {', '.join(_http.LIBRARIES)} is installed: "
+            f"no call can be served from the cassette",
+            flush=True,
+        )
 
 
 def unpatch() -> None:
@@ -323,7 +362,7 @@ def unpatch() -> None:
     global _patched
     if not _patched:
         return
-    httpx.Client.send = _original_send
+    _http.restore_send(_originals)
     _patched = False
 
 
