@@ -215,6 +215,10 @@ class Cassette:
         try:
             os.fchmod(held, 0o600)
             fcntl.flock(held, fcntl.LOCK_EX)
+            # A writer that was killed leaves the copy it was making. No other writer is at
+            # work now, so a copy that is here belongs to none.
+            for left in self.directory.glob(".tmp-*"):
+                left.unlink()
             yield Writer(self)
         finally:
             os.close(held)

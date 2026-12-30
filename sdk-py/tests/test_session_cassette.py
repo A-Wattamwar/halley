@@ -563,3 +563,24 @@ def test_a_source_that_fails_part_way_leaves_nothing(tmp_path):
 def test_only_a_sha256_names_a_blob(tmp_path, sha256):
     with pytest.raises(CassetteError):
         Cassette(tmp_path, ROOT).blob(sha256)
+
+
+def test_the_copy_a_killed_writer_left_is_removed_by_the_next(tmp_path):
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        writer.put_blob(io.BytesIO(MEMORY))
+    (tmp_path / ROOT / ".tmp-left").write_bytes(b"half of a file")
+    with Cassette(tmp_path, ROOT).writing():
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+    assert Cassette(tmp_path, ROOT).blob(MEMORY_SHA256).read_bytes() == MEMORY
+
+
+def test_a_writer_that_waits_leaves_the_copy_the_first_is_making(tmp_path, second_writer):
+    making = tmp_path / "sessions" / ROOT / ".tmp-being-made"
+    with Cassette(tmp_path / "sessions", ROOT).writing():
+        making.write_bytes(b"half of a file")
+        second, _ = second_writer(tmp_path / "sessions")
+        with pytest.raises(subprocess.TimeoutExpired):
+            second.wait(timeout=0.5)
+        assert making.exists()
+    assert second.wait(timeout=60) == 0
+    assert not making.exists()
