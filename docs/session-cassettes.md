@@ -263,6 +263,8 @@ one of them; each plugin says what its harness's log holds. A cassette does not 
   `record` before `fork` has written its entry, and the fork would get a cassette of its own.
 - **A file that only grows, cut or rewritten by its harness.** `record` adds nothing to its
   copy of such a file. How to bring in what the harness wrote in its place is open.
+- **The earlier versions of a file the harness rewrites.** The adapter is given the newest.
+  The versions before it stay in `raw/`, and nothing is derived from them yet.
 - **Removing one thing from a cassette and keeping the rest,** such as a credential. What is
   kept is only added to, so the whole cassette has to go, forks included.
 
