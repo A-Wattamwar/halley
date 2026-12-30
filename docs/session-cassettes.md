@@ -154,9 +154,9 @@ repository.
 ## Play is not replay
 
 `halley ci` replays an application: it runs the code again and answers its model calls from the
-cassette. A harness log does not hold the model's raw requests and responses, so a session
-cannot be re-run that way. `halley session play` shows what happened. To get new output from an
-earlier point, fork.
+cassette. A session is not re-run that way: replay needs the model's raw requests and
+responses, and a harness's log is not assumed to hold them. `halley session play` shows what
+happened. To get new output from an earlier point, fork.
 
 ## Fork
 
@@ -193,8 +193,11 @@ does not depend on it.
 
 ## What a session cassette does not hold
 
+What a harness logs differs from one harness to the next. This page claims nothing about any
+one of them; each plugin says what its harness's log holds. A cassette does not hold:
+
 - **The model's full reasoning**, where the harness stores a summary.
-- **The model's raw requests and responses.**
+- **The model's raw requests and responses**, where the harness does not log them.
 - **Who answered a permission prompt**, where the harness records only the answer.
 - **Changes made outside the session** to files the agent later reads.
 - **The memory a session held**, where the harness's log does not hold what was loaded. For a
