@@ -28,7 +28,9 @@ is. And a cassette inside a git work tree is refused unless git ignores it;
 `.lock`, in the cassette's directory, is an empty file. A writer holds a lock on it, so that
 one writes at a time.
 
-No harness is known here. Stdlib only. POSIX only, and on a file system that has hard links.
+No harness is known here. Stdlib only. POSIX only, and on a file system that has hard links and
+tells case apart. Where `Log` and `log` are one path, two sessions or two files whose names
+differ only in case are taken for one, and nothing says so.
 """
 
 import contextlib

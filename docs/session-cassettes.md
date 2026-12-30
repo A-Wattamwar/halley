@@ -274,6 +274,10 @@ harness's plugin installed. The `halley` command runs it with the interpreter na
 `HALLEY_PYTHON`, or with `python3` from `PATH`. If that Python is too old, or lacks the extra
 or a plugin for the harness, the command stops and says which.
 
+Cassettes are kept on a file system that has hard links and tells case apart. Where names that
+differ only in case are one path, as on macOS by default, two sessions or two files of a
+session so named are taken for one, and nothing says so.
+
 Today's commands do not need the SDK installed. They put its source directory on `PYTHONPATH`,
 and the two that run Python themselves use `python3` from `PATH`. They stay as they are, and
 the record/replay shim keeps working on Python 3.10.
