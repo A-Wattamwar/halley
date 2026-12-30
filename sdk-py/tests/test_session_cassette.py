@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 
 from halley_sdk.session import cassette
-from halley_sdk.session.cassette import Cassette, CassetteError, InsideWorkTree
+from halley_sdk.session.cassette import Added, Cassette, CassetteError, InsideWorkTree
 
 ROOT = "0b7f6a52-1c3e-4d8a-9f60-2e5d7c8b9a10"
 
@@ -584,3 +584,118 @@ def test_a_writer_that_waits_leaves_the_copy_the_first_is_making(tmp_path, secon
         assert making.exists()
     assert second.wait(timeout=60) == 0
     assert not making.exists()
+
+
+# ── A file of the harness that only grows ─────────────────────────────────
+
+FORK = "5e1d0c9b-7a6f-4e3d-8c2b-1a0f9e8d7c6b"
+TURN_1 = b'{"turn": 1, "prompt": "hello"}\n'
+TURN_2 = b'{"turn": 2, "prompt": "and then"}\n'
+
+
+@pytest.fixture
+def log(tmp_path):
+    """A log as a harness keeps it, outside the cassette, holding one turn."""
+    log = tmp_path / "harness" / "log.jsonl"
+    log.parent.mkdir()
+    log.write_bytes(TURN_1)
+    return log
+
+
+def _add(tmp_path, log, name="log.jsonl", session_id=ROOT):
+    with Cassette(tmp_path / "sessions", ROOT).writing() as writer:
+        return writer.add_growing(session_id, name, log)
+
+
+@pytest.mark.parametrize("mask", [0o000, 0o777])
+def test_a_file_is_copied_the_first_time_and_is_private(tmp_path, log, umask, mask):
+    umask(mask)
+    added = _add(tmp_path, log, name="runs/1/log.jsonl")
+    copy = tmp_path / "sessions" / ROOT / "raw" / ROOT / "grows" / "runs" / "1" / "log.jsonl"
+    assert added == Added("runs/1/log.jsonl", cassette.COPIED, len(TURN_1))
+    assert copy == Cassette(tmp_path / "sessions", ROOT).growing(ROOT, "runs/1/log.jsonl")
+    assert copy.read_bytes() == TURN_1
+    assert _mode(copy) == 0o600
+    raw = tmp_path / "sessions" / ROOT / "raw"
+    assert {_mode(path) for path in (raw / ROOT, raw / ROOT / "grows", copy.parent.parent, copy.parent)} == {0o700}
+
+
+def test_the_copy_gains_what_the_file_has_gained(tmp_path, log):
+    _add(tmp_path, log)
+    with open(log, "ab") as harness:
+        harness.write(TURN_2)
+    assert _add(tmp_path, log) == Added("log.jsonl", cassette.GREW, len(TURN_2))
+    assert Cassette(tmp_path / "sessions", ROOT).growing(ROOT, "log.jsonl").read_bytes() == TURN_1 + TURN_2
+
+
+def test_a_file_that_has_gained_nothing_adds_nothing(tmp_path, log):
+    _add(tmp_path, log)
+    assert _add(tmp_path, log) == Added("log.jsonl", cassette.UNCHANGED, 0)
+    assert Cassette(tmp_path / "sessions", ROOT).growing(ROOT, "log.jsonl").read_bytes() == TURN_1
+
+
+def test_a_copy_that_was_cut_short_is_completed(tmp_path, log):
+    # A writer killed part-way through leaves the beginning of the file.
+    _add(tmp_path, log)
+    copy = Cassette(tmp_path / "sessions", ROOT).growing(ROOT, "log.jsonl")
+    with open(copy, "r+b") as cut:
+        cut.truncate(5)
+    assert _add(tmp_path, log) == Added("log.jsonl", cassette.GREW, len(TURN_1) - 5)
+    assert copy.read_bytes() == TURN_1
+
+
+@pytest.mark.parametrize(
+    "now",
+    [TURN_1[:-4], b"X" + TURN_1[1:], b"X" + TURN_1[1:] + TURN_2, TURN_1[:-1] + b"X" + TURN_2, b""],
+    ids=["shorter", "changed", "changed-and-longer", "changed-at-its-end", "emptied"],
+)
+def test_a_file_that_no_longer_begins_with_the_copy_leaves_the_copy_as_it_was(tmp_path, log, now):
+    _add(tmp_path, log)
+    log.write_bytes(now)
+    assert _add(tmp_path, log) == Added("log.jsonl", cassette.DIVERGED, 0)
+    assert Cassette(tmp_path / "sessions", ROOT).growing(ROOT, "log.jsonl").read_bytes() == TURN_1
+
+
+def test_a_file_longer_than_one_read_is_compared_and_added_to_whole(tmp_path, log, monkeypatch):
+    monkeypatch.setattr(cassette, "_CHUNK", 4)
+    _add(tmp_path, log)
+    with open(log, "ab") as harness:
+        harness.write(TURN_2)
+    assert _add(tmp_path, log) == Added("log.jsonl", cassette.GREW, len(TURN_2))
+    log.write_bytes(TURN_1[:-1] + b"X" + TURN_2)
+    assert _add(tmp_path, log).outcome == cassette.DIVERGED
+    assert Cassette(tmp_path / "sessions", ROOT).growing(ROOT, "log.jsonl").read_bytes() == TURN_1 + TURN_2
+
+
+@pytest.mark.parametrize("name", ["runs/./log.jsonl", "runs//log.jsonl", "./runs/log.jsonl", "runs/log.jsonl/"])
+def test_a_name_is_given_back_as_it_is_stored(tmp_path, log, name):
+    assert _add(tmp_path, log, name=name) == Added("runs/log.jsonl", cassette.COPIED, len(TURN_1))
+    assert Cassette(tmp_path / "sessions", ROOT).growing(ROOT, "runs/log.jsonl").read_bytes() == TURN_1
+
+
+def test_each_session_of_a_cassette_has_its_own_files(tmp_path, log):
+    _add(tmp_path, log)
+    log.write_bytes(TURN_2)
+    assert _add(tmp_path, log, session_id=FORK).outcome == cassette.COPIED
+    raw = tmp_path / "sessions" / ROOT / "raw"
+    assert (raw / ROOT / "grows" / "log.jsonl").read_bytes() == TURN_1
+    assert (raw / FORK / "grows" / "log.jsonl").read_bytes() == TURN_2
+
+
+@pytest.mark.parametrize("name", ["", ".", "..", "/etc/passwd", "../log.jsonl", "runs/../../log.jsonl", "a\x00b", None])
+def test_a_name_that_could_lead_out_of_the_session_is_refused(tmp_path, log, name):
+    with pytest.raises(CassetteError):
+        _add(tmp_path, log, name=name)
+    assert _entries(tmp_path / "sessions" / ROOT / "raw") == []
+
+
+def test_a_session_id_that_is_not_plain_is_refused_for_a_file_too(tmp_path, log):
+    with pytest.raises(CassetteError):
+        _add(tmp_path, log, session_id="../" + ROOT)
+    assert _entries(tmp_path / "sessions" / ROOT / "raw") == []
+
+
+def test_a_file_that_is_not_there_adds_nothing(tmp_path, log):
+    with pytest.raises(FileNotFoundError):
+        _add(tmp_path, log.with_name("missing.jsonl"))
+    assert _entries(tmp_path / "sessions" / ROOT / "raw") == []

@@ -3,8 +3,13 @@
 A cassette is a directory named by the id of its root session, in the sessions directory:
 
     <sessions directory>/<root session id>/
-      raw/              the harness's own files of each session
-      blobs/sha256/     files read from disk, stored by content
+      raw/<session id>/grows/<name>   a file of the harness that only grows, as a log does
+      blobs/sha256/                   files read from disk, stored by content
+
+`raw/` holds the files a harness keeps for a session, byte for byte, under the name each has
+in the session. The caller says which files there are. A file that only grows is copied once
+and then added to: each time, the copy gains what the file has gained. If the file no longer
+begins with what the copy holds, the copy is left as it is.
 
 A file read from disk is stored once, under the SHA-256 of its content, at
 `blobs/sha256/<first two hex digits>/<64 hex digits>`. That is where ATIF's archive layout
@@ -28,13 +33,32 @@ import os
 import re
 import subprocess
 import tempfile
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 from typing import BinaryIO, Iterator, Optional, Tuple
 
 # One path component that is not hidden and cannot be taken for an option.
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _CHUNK = 1 << 20
+
+# What adding one of the harness's files did.
+COPIED = "copied"  # the cassette had no copy of the file, and has one now
+GREW = "grew"  # the copy gained what the file had gained
+UNCHANGED = "unchanged"  # the cassette holds the file as it is
+DIVERGED = "diverged"  # the file no longer begins with the copy, which is left as it was
+
+
+@dataclass(frozen=True)
+class Added:
+    """What adding one of the harness's files did, and how many bytes the cassette gained.
+
+    `name` is the file's name as the cassette stores it: `runs/./1.jsonl` is `runs/1.jsonl`.
+    """
+
+    name: str
+    outcome: str
+    size: int
 
 
 class CassetteError(Exception):
@@ -71,6 +95,26 @@ def _session_id(value: str) -> str:
             "starting with a letter or digit"
         )
     return value
+
+
+def _file_name(value: str) -> PurePosixPath:
+    """`value` as a path below a session's own directory.
+
+    It is the name a file has in its session, such as `log.jsonl` or `runs/1.jsonl`. It comes
+    from outside, so one that could lead out of the session's directory is refused.
+    """
+    path = PurePosixPath(value) if isinstance(value, str) and "\0" not in value else None
+    if path is None or path.is_absolute() or not path.parts or ".." in path.parts:
+        raise CassetteError(f"{value!r} cannot name a session's file here: a relative path with no '..' in it")
+    return path
+
+
+def _begins_with(file: BinaryIO, start: BinaryIO) -> bool:
+    """Whether `file` begins with all of `start`. If it does, `file` is left just past it."""
+    for chunk in iter(lambda: start.read(_CHUNK), b""):
+        if file.read(len(chunk)) != chunk:
+            return False
+    return True
 
 
 def _make_dir(directory: Path) -> None:
@@ -196,6 +240,10 @@ class Cassette:
             raise CassetteError(f"{sha256!r} is not a SHA-256 as 64 lowercase hex digits")
         return self.directory / "blobs" / "sha256" / sha256[:2] / sha256
 
+    def growing(self, session_id: str, name: str) -> Path:
+        """Where the copy of a session's file that only grows is, or would be."""
+        return self.directory / "raw" / _session_id(session_id) / "grows" / _file_name(name)
+
     @contextlib.contextmanager
     def writing(self) -> Iterator["Writer"]:
         """Make the cassette's directories if they are missing, and give the means to add to it.
@@ -252,3 +300,36 @@ class Writer:
         held, sha256, _ = _private_copy(source, self.cassette.directory)
         self._keep(held, self.cassette.blob(sha256))
         return sha256
+
+    def add_growing(self, session_id: str, name: str, source: Path) -> Added:
+        """Bring the copy of a session's file that only grows up to date with `source`.
+
+        The first time, the file is copied. After that the copy gains what the file has gained.
+        If the file no longer begins with what the copy holds, because the harness cut or
+        rewrote it, the copy is left as it is and the outcome is `DIVERGED`.
+
+        The check and the copy are two steps. A file that the harness cuts and writes anew in
+        place between the two is not seen, and the copy gains the end of the new file.
+        """
+        copy = self.cassette.growing(session_id, name)
+        name = str(_file_name(name))
+        with open(source, "rb") as theirs:
+            _make_dir(copy.parent)
+            created = not copy.exists()
+            if not created:
+                with open(copy, "rb") as ours:
+                    if not _begins_with(theirs, ours):
+                        return Added(name, DIVERGED, 0)
+            flags = os.O_WRONLY | os.O_APPEND | (os.O_CREAT | os.O_EXCL if created else 0)
+            with os.fdopen(os.open(copy, flags, 0o600), "ab") as ours:
+                if created:
+                    os.fchmod(ours.fileno(), 0o600)
+                size = 0
+                for chunk in iter(lambda: theirs.read(_CHUNK), b""):
+                    ours.write(chunk)
+                    size += len(chunk)
+                ours.flush()
+                os.fsync(ours.fileno())
+        if created:
+            return Added(name, COPIED, size)
+        return Added(name, GREW if size else UNCHANGED, size)
