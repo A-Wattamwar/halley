@@ -29,6 +29,9 @@ An entry of Halley's names an event by its trajectory's id and its own. Deriving
 not lose an event that an entry names, so the caller says which events are named, and if one
 of them is not among the events `atif` reads from the new file, nothing is put in place.
 
+In one events file a trajectory's id is its own. So if the events of two sessions have a
+trajectory id in common, nothing is put in place: `atif` would take the two for one.
+
 What the adapter writes is copied line for line, and no line is changed. Two kinds of line
 are left out: the opening line of each session's events after the first, since a file has
 one, and a blank line. A later opening line is not compared with the first. A last line
@@ -114,7 +117,8 @@ def derive(writer: Writer, adapter: Any, named: Iterable[EventName] = ()) -> Der
     entries, and reads a correction in place of the entry it corrects.
 
     Raises `DeriveError` if the cassette holds no session's files, if the adapter fails, if
-    what it wrote is not an ATIF events file, or if `atif` cannot make the view from it.
+    what it wrote is not an ATIF events file, if two sessions' events have a trajectory id in
+    common, or if `atif` cannot make the view.
     Raises `EventsGone`, which is a `DeriveError`, if an event that is `named` is not among
     the events `atif` reads from the new file. The events file and the view the cassette had
     then stay.
@@ -125,12 +129,13 @@ def derive(writer: Writer, adapter: Any, named: Iterable[EventName] = ()) -> Der
     if not sessions:
         raise DeriveError(f"{cassette.directory} holds no session's files, so there is nothing to derive from")
     findings: List[Any] = []
+    owners: Dict[str, str] = {}
     with writer.scratch() as work:
         events = work / EVENTS
         with _private(events) as merged:
             for session_id in sessions:
                 converted = _convert(adapter, cassette, session_id, work, findings)
-                _copy_records(converted, merged, session_id, with_opening=session_id == sessions[0])
+                _copy_records(converted, merged, session_id, owners, with_opening=session_id == sessions[0])
         view = work / VIEW
         try:
             read: List[Any] = []
@@ -178,10 +183,13 @@ def _convert(adapter: Any, cassette: Cassette, session_id: str, work: Path, find
     return converted
 
 
-def _copy_records(converted: Path, merged: BinaryIO, session_id: str, with_opening: bool) -> None:
+def _copy_records(
+    converted: Path, merged: BinaryIO, session_id: str, owners: Dict[str, str], with_opening: bool
+) -> None:
     """Add the records the adapter wrote for one session to the events file, line for line.
 
     The opening line, which says the file holds ATIF events, is copied only `with_opening`.
+    `owners` has, for each trajectory id met so far, the session whose events hold it.
     """
     with open(converted, "rb") as theirs:
         opening = theirs.readline()
@@ -191,7 +199,13 @@ def _copy_records(converted: Path, merged: BinaryIO, session_id: str, with_openi
             merged.write(_whole(opening))
         for line in theirs:
             if line.strip():
-                _record(line, session_id)
+                record = _record(line, session_id)
+                trajectory_id = record.get("trajectory_id") if record.get("type") == "event" else None
+                if isinstance(trajectory_id, str) and owners.setdefault(trajectory_id, session_id) != session_id:
+                    raise DeriveError(
+                        f"the events of sessions {owners[trajectory_id]} and {session_id} both have a trajectory "
+                        f"with the id {trajectory_id!r}, and in one events file a trajectory's id is its own"
+                    )
                 merged.write(_whole(line))
 
 

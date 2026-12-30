@@ -258,6 +258,26 @@ def test_a_cassette_that_holds_no_root_session_is_derived_from_the_sessions_it_h
     assert _derive(held).events.read_bytes() == b"".join(_lines(_records(AFTER, PROMPT)))
 
 
+class OneTrajectoryId(MadeUp):
+    """An adapter that gives the trajectory of every session the same id."""
+
+    def import_path(self, source, destination, *, options=None):
+        records = _records(options.session_id, (source / "log.jsonl").read_bytes())
+        atif.write_raw_records([records[0]] + [{**record, "trajectory_id": "main"} for record in records[1:]], destination)
+        return ConvertResult()
+
+
+def test_a_trajectory_id_that_two_sessions_events_share_stops_deriving(held, record):
+    record(PROMPT)
+    assert _steps(_derive(held, OneTrajectoryId()).view) == [("main", "user", "hello")]
+    last = ((held.directory / EVENTS).read_bytes(), (held.directory / VIEW).read_bytes())
+    record(PROMPT_2, session_id=AFTER)
+    with pytest.raises(DeriveError, match=f"sessions {ROOT} and {AFTER} both have a trajectory with the id 'main'"):
+        _derive(held, OneTrajectoryId())
+    assert ((held.directory / EVENTS).read_bytes(), (held.directory / VIEW).read_bytes()) == last
+    assert _entries(held.directory) == DERIVED
+
+
 # ── When it cannot be made ────────────────────────────────────────────────
 
 
