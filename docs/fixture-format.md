@@ -385,9 +385,15 @@ started itself that ends the thread, not the run, and the run exits 0. Under
 `asyncio`, or when the caller collects the result of a `ThreadPoolExecutor`
 future, the exit reaches the main thread and the run exits 78.
 
-Every Python process the agent starts loads the shim and writes the
-served-entries file when it exits. A child that outlives the agent overwrites
-the agent's entries with its own, which are usually none.
+Every Python process the agent starts loads the shim. Each writes the calls it
+serves, as it serves them, to a file of its own, and the run is evaluated on
+the calls of all of them. One process's calls keep their order; processes are
+interleaved by when each call started. The run is evaluated once the agent
+itself exits, so a call a surviving child serves later is missed.
+
+In hybrid mode a process that made a live call writes a hybrid cassette of its
+own calls, not of the run's. Two that finish in the same second write the same
+file.
 
 ### Tool-effect-safe replay: in-process tool limitation
 

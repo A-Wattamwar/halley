@@ -1480,3 +1480,25 @@ D24 left `infra/clickhouse/migrations/`, `infra/postgres/migrations/`, the Postg
 `infra/clickhouse/init/000_create_database.sh` in the repository as historical reference,
 unmounted. They are deleted. `db/` holds the migrations the stack runs; the originals are in
 the history before this change. `infra/redis/redis.conf` is still mounted and stays.
+
+### D59. Each process keeps its own served entries; the evaluator reads them all and derives the cost.
+
+Every Python process the agent starts loads the shim and inherits `HALLEY_SERVED_JSON` and
+`HALLEY_COST_JSON`. Each used to write the whole file when it exited, so the last process to
+exit decided what the run was evaluated on. A launcher, or a child that outlived the agent,
+replaced the agent's entries with its own, which were usually none (#3).
+
+A process now appends each call to a file of its own under `<path>.d/` as it serves it
+(`sdk-py/halley_sdk/_run_files.py`). The evaluator merges the files by start time and derives
+the cost summary from the merged entries, so the shim no longer writes one; a process only
+notes the hybrid cassette it wrote. The CLI gives each fixture's run an empty directory. The
+check that a shim loaded at all moved from the CLI to the evaluator, which knows the layout.
+
+Two alternatives were set aside. One file merged under a lock at exit needs a lock that works
+on every platform, and still misses a process that is killed or is running when the run is
+evaluated. One file that every process appends to lets large entries from two processes
+interleave.
+
+**Tradeoff:** the two paths no longer name files the shim writes; the entries are read with
+`load_served`. A call a surviving child serves after the run is evaluated is missed. Each
+process that makes a live call still writes a hybrid cassette of its own.
