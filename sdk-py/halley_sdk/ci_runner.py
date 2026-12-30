@@ -4,9 +4,9 @@ CI runner: evaluate a single fixture's replay results.
 Called by the halley CLI after the agent subprocess exits.
 Reads the replay results from the shim's output and evaluates invariants.
 
-This module only uses stdlib + halley_sdk.invariants + halley_sdk.schema_inference.
-It deliberately avoids importing halley_sdk.replayer (which needs httpx) so it
-can run in any Python env (e.g. system python3 without httpx installed).
+This module only uses stdlib + halley_sdk.invariants + halley_sdk.schema_inference +
+halley_sdk._run_files. It deliberately avoids importing halley_sdk.replayer (which needs
+httpx) so it can run in any Python env (e.g. system python3 without httpx installed).
 """
 
 import json
@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
+from halley_sdk._run_files import cost_summary, load_served
 from halley_sdk.invariants import evaluate_invariants
 
 
@@ -25,11 +26,17 @@ def evaluate_fixture(
 
     Args:
         fixture_path: Path to the fixture's <slug>.json.
-        served_json_path: Path to the JSON file with served replay entries.
+        served_json_path: The HALLEY_SERVED_JSON path the agent ran with. The entries of
+            every process that served a call are read from under it.
 
     Returns:
         List of result dicts for JUnit output.
     """
+    return _evaluate(fixture_path, load_served(served_json_path))
+
+
+def _evaluate(fixture_path: str, served: list[dict] | None) -> list[dict[str, Any]]:
+    """Evaluate a fixture against the served entries; None means no shim loaded."""
     # Load fixture directly — no Cassette class needed (avoids httpx dependency).
     with open(fixture_path) as f:
         fixture = json.load(f)
@@ -38,8 +45,14 @@ def evaluate_fixture(
     invariants: dict = fixture.get("invariants", {})
     observations: list[dict] = fixture.get("observations", [])
 
-    with open(served_json_path) as f:
-        served = json.load(f)
+    if served is None:
+        return [{
+            "fixture_slug": slug,
+            "invariant_name": "replay",
+            "passed": False,
+            "message": "no served entries were written: the shim did not activate",
+            "time_s": 0.0,
+        }]
 
     results = evaluate_invariants(
         invariants=invariants,
@@ -74,9 +87,20 @@ def evaluate_fixture(
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        print(f"Usage: {sys.argv[0]} <fixture.json> <served.json>", file=sys.stderr)
+    if len(sys.argv) not in (3, 4):
+        print(f"Usage: {sys.argv[0]} <fixture.json> <served.json> [<cost.json>]", file=sys.stderr)
         sys.exit(1)
-    results = evaluate_fixture(sys.argv[1], sys.argv[2])
+    # Read once, so the results and the cost summary describe the same entries.
+    served = load_served(sys.argv[2])
+    results = _evaluate(sys.argv[1], served)
     json.dump(results, sys.stdout, indent=2)
     print()
+    if len(sys.argv) == 4:
+        # The run's cost, for the CLI's hybrid summary. Written after the results, and a
+        # failure is only reported: the cost bookkeeping must not hide what the replay was
+        # evaluated to.
+        try:
+            with open(sys.argv[3], "w") as f:
+                json.dump(cost_summary(served or [], sys.argv[3]), f)
+        except OSError as error:
+            print(f"[halley] cost summary not written: {error}", file=sys.stderr)

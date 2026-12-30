@@ -336,7 +336,7 @@ def test_pure_mode_refuses_to_resolve_a_provider_host(no_system_resolver, replay
     with pytest.raises(socket.gaierror, match="refused to resolve api.openai.com"):
         socket.getaddrinfo(b"api.openai.com", 443)
 
-    replayer._write_served()
+    replayer._finish()
     assert "refused 2 name lookup(s) for api.openai.com" in capsys.readouterr().out
 
 

@@ -17,7 +17,8 @@ Hybrid mode (HALLEY_HYBRID=1 or HALLEY_MODE=hybrid):
   MISS → real live call to the provider, response recorded as a new
          cassette version for diffing. Reports live-call count + cost.
 
-Both modes write served entries to HALLEY_SERVED_JSON for invariant evaluation.
+Both modes keep the served entries for invariant evaluation: each call is written under
+HALLEY_SERVED_JSON as it is served, in a file of this process's own (see `_run_files.py`).
 """
 
 import atexit
@@ -30,7 +31,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from halley_sdk import _http
+from halley_sdk import _http, _run_files
 from halley_sdk.canonical import canonical_hash
 from halley_sdk.schema_inference import compute_span_cost
 
@@ -157,7 +158,7 @@ def _fail_pure(reason: str) -> None:
     msg = f"[halley-shim] REPLAY MISS at call #{_call_index}: {reason}. Pure mode — failing."
     print(msg, flush=True)
     _miss_errors.append(msg)
-    _write_served()
+    _finish()
     sys.exit(78)
 
 
@@ -176,8 +177,20 @@ def _check_irreversible_tool(request_body: dict) -> None:
             )
             print(msg, flush=True)
             _miss_errors.append(msg)
-            _write_served()
+            _finish()
             sys.exit(79)  # EX_DATAERR-adjacent, distinct from pure-miss (78)
+
+
+def _keep(entry: dict) -> None:
+    """Hold a served entry, and write it out now.
+
+    Written as it is served, not at exit: the process may be killed, or may still be running
+    when the run is evaluated.
+    """
+    _served.append(entry)
+    served_path = os.environ.get("HALLEY_SERVED_JSON")
+    if served_path:
+        _run_files.append_served(served_path, entry)
 
 
 # ── Interceptor ──────────────────────────────────────────────────────────
@@ -264,7 +277,7 @@ def _before_send(request: Any) -> tuple[Any, dict | None]:
             "input_body": request_body,
             "output_body": output_body,
         }
-        _served.append(served_entry)
+        _keep(served_entry)
         _call_index += 1
 
         return _http.response_class(request)(
@@ -334,7 +347,7 @@ def _after_live(live: dict, live_response: Any) -> None:
         "input_body": request_body,
         "output_body": live_body,
     }
-    _served.append(live_entry)
+    _keep(live_entry)
     _live_calls.append(live_entry)
     _call_index += 1
 
@@ -382,6 +395,9 @@ def patch(cassette_path: str, mode: str = "pure") -> None:
     _live_calls = []
     _miss_errors = []
     _written = False
+    served_path = os.environ.get("HALLEY_SERVED_JSON")
+    if served_path:
+        _run_files.mark_active(served_path)
 
     # Load irreversible tools from env (set by CLI from halley.config.json).
     irreversible_env = os.environ.get("HALLEY_IRREVERSIBLE_TOOLS", "")
@@ -432,8 +448,8 @@ def get_miss_errors() -> list[str]:
     return list(_miss_errors)
 
 
-def _write_served() -> None:
-    """Write served entries and hybrid cassette (idempotent)."""
+def _finish() -> None:
+    """Report the replay and write the hybrid cassette (idempotent)."""
     global _written
     if _written:
         return
@@ -463,27 +479,9 @@ def _write_served() -> None:
             flush=True,
         )
 
-    # Write served entries for invariant evaluation.
-    output_path = os.environ.get("HALLEY_SERVED_JSON")
-    if output_path:
-        with open(output_path, "w") as f:
-            json.dump(_served, f, indent=2)
-        print(f"[halley-shim] served entries written to {output_path}", flush=True)
-
     # Hybrid: write a new cassette version alongside the old.
     if _live_calls and _cassette:
         _write_hybrid_cassette()
-
-    # Write cost summary for CLI to parse.
-    cost_path = os.environ.get("HALLEY_COST_JSON")
-    if cost_path:
-        summary = {
-            "hits": hits,
-            "live_calls": live,
-            "total_cost_usd": total_live_cost,
-        }
-        with open(cost_path, "w") as f:
-            json.dump(summary, f)
 
 
 def _write_hybrid_cassette() -> None:
@@ -527,19 +525,12 @@ def _write_hybrid_cassette() -> None:
         flush=True,
     )
 
-    # Record path for CLI to know the new cassette.
+    # Note the new cassette for the cost summary.
     cost_path = os.environ.get("HALLEY_COST_JSON")
     if cost_path:
-        try:
-            with open(cost_path) as f:
-                data = json.load(f)
-        except Exception:
-            data = {}
-        data["hybrid_cassette_slug"] = new_slug
-        with open(cost_path, "w") as f:
-            json.dump(data, f)
+        _run_files.note_cassette(cost_path, new_slug)
 
 
 def _on_exit() -> None:
-    """atexit handler — write served + hybrid cassette."""
-    _write_served()
+    """atexit handler — report the replay and write the hybrid cassette."""
+    _finish()
