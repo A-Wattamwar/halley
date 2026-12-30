@@ -137,6 +137,14 @@ again whenever it has changed, each version under its digest. The versions are n
 1 in the order `record` saw them, and the number is in each version's name, so their order
 needs no index. A file changed back to what it was is a version of its own. Each file keeps
 the name it has in its session, under `grows/` or `rewritten/`. The adapter reads both kinds.
+
+A harness that writes a file in place can be part-way through when `record` reads it. So a
+rewritten file that has changed is read twice, with a short pause between, and kept only if
+the two readings are the same. If they keep differing, the file is left for a later run, and
+`record` says so. A file that never holds still for the length of the pause is never kept.
+This makes a part-written version unlikely and does not rule it out: a file left part-written
+for longer than the pause, such as one cut to nothing and not yet written, is kept as a
+version. The whole file follows as the next version when `record` runs again.
 If a file that only grows no longer begins with what `raw/` holds, because the harness cut or
 rewrote it, `record` leaves its copy as it is, adds nothing to it, and says so. It still
 takes its file snapshot.
