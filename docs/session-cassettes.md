@@ -38,8 +38,8 @@ Three rules:
 
 - **The record is never rewritten.** A correction is a new record that points at the one it
   corrects.
-- **Every event names the raw line it came from**, by line number and digest. If the mapping
-  improves, the record is rebuilt from `raw/`.
+- **Every event that comes from a line of the log names it**, by line number and digest. If
+  the mapping improves, the record is rebuilt from `raw/`.
 - **Bytes are stored once**, under the SHA-256 of their content.
 
 These are git's techniques: content addressing, parent pointers and named references.
