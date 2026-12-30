@@ -20,29 +20,32 @@ Kiro CLI, Claude Code or Cursor. The two are separate, and both stay.
 
 ## What a session cassette is
 
-A directory, one per session:
+A directory, one for a session and the forks made from it. It is named by the id of the first
+of them, the root session:
 
 ```
-<session id>/
-  raw/                    kept: the harness's own log files, byte for byte
+<root session id>/
+  raw/<session id>/       kept: the harness's own log files of each session, byte for byte
   blobs/sha256/<digest>   kept: files read from disk, such as memory files, stored by content
-  halley.jsonl            kept: Halley's own entries, such as memory snapshots and savepoints
+  halley.jsonl            kept: Halley's own entries: memory snapshots, savepoints and forks
   session.atif-e.jsonl    derived: ATIF v2.0 events, in order
   session.atif.jsonl      derived: a view of the events, steps with their tool actions
 ```
 
 The format is the [Agent Trajectory Interchange Format](https://github.com/harbor-framework/atif),
 an open format for agent runs, read and written with its `atif` Python package. Halley adds
-only what ATIF leaves open, as extension records under its own namespace.
+only what ATIF leaves open, as extension records under its own namespace. There is one
+exception, the parent of a fork, described under [Fork](#fork).
 
 Four rules:
 
 - **What is kept is never rewritten.** `raw/`, `blobs/` and `halley.jsonl` are only added to.
   A correction to one of Halley's entries is a new entry that points at the one it corrects.
 - **What is derived can be derived again.** The events file is made from `raw/` by the
-  plugin's adapter, with Halley's entries placed in it as extension records. The view is made
-  from the events. Neither holds anything that is not in what is kept, so when the mapping
-  improves, both are made again. `record` derives them each time it has added something.
+  plugin's adapter, with Halley's entries placed in it: as extension records, and for a fork
+  as a trajectory event that names its parent. The view is made from the events. Neither
+  holds anything that is not in what is kept, so when the mapping improves, both are made
+  again. `record` derives them each time it has added something.
 - **An event is named the same way every time.** An event that comes from a line of a log
   names that line, by file, line number and digest. An adapter makes the id of an event, and
   of a trajectory, from what the log holds for it, such as the line's own id, and not from
@@ -124,8 +127,27 @@ earlier point, fork.
 
 ## Fork
 
-A fork is recorded as a new trajectory that names its parent and the event it left from. The
-parent is not changed.
+A fork is a new session of the harness, with a log of its own. It is recorded in the cassette
+of the session it was made from. Its log goes under `raw/` beside its parent's. Its events go
+into the same events file, as a trajectory that names its parent trajectory and the event it
+left from. A fork of a fork goes into that cassette too. The parent is not changed.
+
+One cassette holds a session and its forks because ATIF resolves a parent only inside one
+file. Tried with `atif` 2.0.0:
+
+- **Both in one events file:** the view fills the fork's `parent_step_id` and lists the fork
+  in its parent's `child_trajectory_ids`. This holds when the two have different session ids,
+  when the parent's events go on after the fork's begin, and for a fork of a fork.
+- **The fork in a file of its own:** the events file validates, but in the view
+  `parent_step_id` is not filled and no parent lists the fork. If the fork is marked as
+  leaving out its parent's steps (`parent_steps_excluded`), the view fails validation.
+
+ATIF reads a fork's parent from fields of a trajectory event of the fork, not from an
+extension record. So the entry for a fork in `halley.jsonl` holds the new session's id, the
+parent trajectory and the event left from, and deriving adds a trajectory event for the fork
+that names its parent, with an id made from the entry. This is the one place where Halley
+writes ATIF's own fields. ATIF does not report a parent that is not in the file, so the check
+before a new events file is put in place covers a fork's parent too.
 
 Starting the forked session differs by harness, so it is the work of the plugin's launcher.
 Halley gives it the conversation up to the fork point and the memory files of the snapshot, and
@@ -138,6 +160,12 @@ does not depend on it.
 - **The model's raw requests and responses.**
 - **Who answered a permission prompt**, where the harness records only the answer.
 - **Changes made outside the session** to files the agent later reads.
+
+## Not designed yet
+
+- **What a fork's own log repeats.** A harness may write the conversation a fork started from
+  into the fork's log. Whether those lines become steps of the fork's trajectory, or are left
+  out and the fork marked as leaving out its parent's steps, is open.
 
 ## Privacy
 
