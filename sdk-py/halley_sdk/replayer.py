@@ -126,6 +126,10 @@ _patched: bool = False
 _miss_errors: list[str] = []
 _written: bool = False
 
+# The process's main thread when the shim loads. A child forked from it keeps it. A child forked
+# from any other thread has that thread as its main thread, and is still in its function.
+_main_thread_at_load = threading.main_thread()
+
 # Irreversible tool config: set from env HALLEY_IRREVERSIBLE_TOOLS (comma-sep)
 _irreversible_tools: set[str] = set()
 
@@ -164,11 +168,15 @@ def _end_run(status: int, message: str) -> None:
     the answer and exit 0, or wait for the thread for ever. So the process is ended at once
     from there: the standard streams are flushed, and nothing else of the agent's runs.
 
+    A child forked from a thread counts as that thread. Python makes the thread the child's
+    main thread, but the child is still in the thread's function, and `SystemExit` there ends
+    the child with 0.
+
     An exception ends a thread alone as well. So from a thread the process is ended whatever
     the report does: a standard output that is closed, or a hybrid cassette that cannot be
     written, is told on the standard error if it can be, and the status is the same.
     """
-    if threading.current_thread() is threading.main_thread():
+    if threading.current_thread() is _main_thread_at_load:
         _report_end(message)
         sys.exit(status)
     try:

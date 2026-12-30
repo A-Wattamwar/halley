@@ -8,6 +8,10 @@ No test can reach a provider. Every client has a transport that answers 500, so 
 shim lets through fails the script.
 """
 
+import os
+
+import pytest
+
 from halley_sdk import _run_files
 
 from .test_http_libraries import REQUEST, URL, _fixture, _run
@@ -127,6 +131,72 @@ def test_a_miss_in_the_main_thread_still_unwinds_the_agent(tmp_path):
     )
 
     assert done.returncode == 78
+    assert "finally ran" in done.stdout
+    assert "exit handler ran" in done.stdout
+
+
+# ── A child the agent forks ───────────────────────────────────────────────
+#
+# A child made by `os.fork()` has one thread, the one that forked, and Python makes it the
+# child's main thread. Each script prints how its child exited. The child's client does not
+# read the system's proxy settings: on macOS that lookup aborts a child forked from a thread.
+
+needs_fork = pytest.mark.skipif(not hasattr(os, "fork"), reason="os.fork is not available")
+CHILD_CLIENT = "httpx.Client(trust_env=False, transport=httpx.MockTransport(lambda request: httpx.Response(500)))"
+
+
+def _fork_and_call(call: str, in_a_thread: bool) -> str:
+    """A script that forks, from a thread or from the main thread, and makes `call` in the child."""
+    script = (
+        "import atexit, halley_sdk.auto, httpx, os, threading, warnings\n"
+        "warnings.simplefilter('ignore', DeprecationWarning)  # fork() with threads running\n"
+        "def fork_and_call():\n"
+        "    pid = os.fork()\n"
+        "    if pid == 0:\n"
+        "        atexit.register(print, 'exit handler ran', flush=True)\n"
+        "        try:\n"
+        f"            {call}\n"
+        "        finally:\n"
+        "            print('finally ran', flush=True)\n"
+        "        os._exit(3)  # the call did not end the child\n"
+        "    _, status = os.waitpid(pid, 0)\n"
+        "    print('child exited with', os.waitstatus_to_exitcode(status), flush=True)\n"
+    )
+    if in_a_thread:
+        return script + "thread = threading.Thread(target=fork_and_call)\nthread.start()\nthread.join()\n"
+    return script + "fork_and_call()\n"
+
+
+@needs_fork
+def test_a_miss_in_a_child_forked_from_a_thread_ends_the_child_with_78(tmp_path):
+    call = f"{CHILD_CLIENT}.post({URL!r}, json={{'other': 1}}).raise_for_status()"
+    done = _run(_fork_and_call(call, in_a_thread=True), HALLEY_REPLAY=_fixture(tmp_path))
+
+    assert "REPLAY MISS at call #0" in done.stdout
+    assert "child exited with 78" in done.stdout
+    assert "finally ran" not in done.stdout
+
+
+@needs_fork
+def test_the_irreversible_tool_guard_in_a_child_forked_from_a_thread_ends_the_child_with_79(tmp_path):
+    body = {"model": "gpt-4o-mini", "tools": [{"type": "function", "function": {"name": "send_email"}}]}
+    done = _run(
+        _fork_and_call(f"{CHILD_CLIENT}.post({URL!r}, json={body!r})", in_a_thread=True),
+        HALLEY_REPLAY=_fixture(tmp_path),
+        HALLEY_HYBRID="1",
+        HALLEY_IRREVERSIBLE_TOOLS="send_email",
+    )
+
+    assert "IRREVERSIBLE TOOL GUARD" in done.stdout
+    assert "child exited with 79" in done.stdout
+
+
+@needs_fork
+def test_a_miss_in_a_child_forked_from_the_main_thread_still_unwinds_the_child(tmp_path):
+    call = f"{CHILD_CLIENT}.post({URL!r}, json={{'other': 1}}).raise_for_status()"
+    done = _run(_fork_and_call(call, in_a_thread=False), HALLEY_REPLAY=_fixture(tmp_path))
+
+    assert "child exited with 78" in done.stdout
     assert "finally ran" in done.stdout
     assert "exit handler ran" in done.stdout
 
