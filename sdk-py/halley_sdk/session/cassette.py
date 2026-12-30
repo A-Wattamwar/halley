@@ -4,12 +4,16 @@ A cassette is a directory named by the id of its root session, in the sessions d
 
     <sessions directory>/<root session id>/
       raw/<session id>/grows/<name>   a file of the harness that only grows, as a log does
+      raw/<session id>/rewritten/<name>/<number>-<sha256>
+                                      each version of a file the harness rewrites
       blobs/sha256/                   files read from disk, stored by content
 
 `raw/` holds the files a harness keeps for a session, byte for byte, under the name each has
 in the session. The caller says which files there are. A file that only grows is copied once
 and then added to: each time, the copy gains what the file has gained. If the file no longer
-begins with what the copy holds, the copy is left as it is.
+begins with what the copy holds, the copy is left as it is. A file the harness rewrites is
+kept whole each time it is found changed: the versions are numbered from 1 in the order they
+were seen, and each is named by its number and the SHA-256 of its content.
 
 A file read from disk is stored once, under the SHA-256 of its content, at
 `blobs/sha256/<first two hex digits>/<64 hex digits>`. That is where ATIF's archive layout
@@ -35,16 +39,18 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import BinaryIO, Iterator, Optional, Tuple
+from typing import BinaryIO, Iterator, List, Optional, Tuple
 
 # One path component that is not hidden and cannot be taken for an option.
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_VERSION = re.compile(r"([0-9]{6,})-[0-9a-f]{64}")
 _CHUNK = 1 << 20
 
 # What adding one of the harness's files did.
 COPIED = "copied"  # the cassette had no copy of the file, and has one now
 GREW = "grew"  # the copy gained what the file had gained
+NEW_VERSION = "new version"  # the file had changed, and is kept as its newest version
 UNCHANGED = "unchanged"  # the cassette holds the file as it is
 DIVERGED = "diverged"  # the file no longer begins with the copy, which is left as it was
 
@@ -244,6 +250,22 @@ class Cassette:
         """Where the copy of a session's file that only grows is, or would be."""
         return self.directory / "raw" / _session_id(session_id) / "grows" / _file_name(name)
 
+    def rewritten(self, session_id: str, name: str) -> Path:
+        """The directory where the versions of a session's file that the harness rewrites are, or would be."""
+        return self.directory / "raw" / _session_id(session_id) / "rewritten" / _file_name(name)
+
+    def versions(self, session_id: str, name: str) -> List[Path]:
+        """The versions kept of a session's file that the harness rewrites, oldest first."""
+        directory = self.rewritten(session_id, name)
+        if not directory.is_dir():
+            return []
+        numbered = [
+            (_VERSION.fullmatch(path.name), path)
+            for path in directory.iterdir()
+            if path.is_file() and not path.is_symlink()
+        ]
+        return [path for _, path in sorted((int(match.group(1)), path) for match, path in numbered if match)]
+
     @contextlib.contextmanager
     def writing(self) -> Iterator["Writer"]:
         """Make the cassette's directories if they are missing, and give the means to add to it.
@@ -333,3 +355,21 @@ class Writer:
         if created:
             return Added(name, COPIED, size)
         return Added(name, GREW if size else UNCHANGED, size)
+
+    def add_rewritten(self, session_id: str, name: str, source: Path) -> Added:
+        """Keep `source` as the newest version of a session's file that the harness rewrites.
+
+        A file that is as its newest version has it adds nothing. Otherwise the file is kept
+        whole as the next version, and the versions before it stay.
+        """
+        directory = self.cassette.rewritten(session_id, name)
+        versions = self.cassette.versions(session_id, name)
+        name = str(_file_name(name))
+        with open(source, "rb") as theirs:
+            held, sha256, size = _private_copy(theirs, self.cassette.directory)
+        if versions and versions[-1].name.endswith(f"-{sha256}"):
+            os.unlink(held)
+            return Added(name, UNCHANGED, 0)
+        number = int(versions[-1].name.split("-")[0]) + 1 if versions else 1
+        self._keep(held, directory / f"{number:06d}-{sha256}")
+        return Added(name, NEW_VERSION if versions else COPIED, size)

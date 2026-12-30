@@ -699,3 +699,116 @@ def test_a_file_that_is_not_there_adds_nothing(tmp_path, log):
     with pytest.raises(FileNotFoundError):
         _add(tmp_path, log.with_name("missing.jsonl"))
     assert _entries(tmp_path / "sessions" / ROOT / "raw") == []
+
+
+# ── A file the harness rewrites ───────────────────────────────────────────
+
+SETTINGS_1 = b'{"model": "one"}\n'
+SETTINGS_2 = b'{"model": "two", "title": "a session"}\n'
+SHA_1 = hashlib.sha256(SETTINGS_1).hexdigest()
+SHA_2 = hashlib.sha256(SETTINGS_2).hexdigest()
+
+
+@pytest.fixture
+def settings(tmp_path):
+    """A file as a harness keeps it, outside the cassette, which the harness writes anew."""
+    settings = tmp_path / "harness" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_bytes(SETTINGS_1)
+    return settings
+
+
+def _keep(tmp_path, settings, name="settings.json", session_id=ROOT):
+    with Cassette(tmp_path / "sessions", ROOT).writing() as writer:
+        return writer.add_rewritten(session_id, name, settings)
+
+
+def _versions(tmp_path, name="settings.json") -> list:
+    return [path.name for path in Cassette(tmp_path / "sessions", ROOT).versions(ROOT, name)]
+
+
+@pytest.mark.parametrize("mask", [0o000, 0o777])
+def test_a_rewritten_file_is_kept_as_its_first_version_and_is_private(tmp_path, settings, umask, mask):
+    umask(mask)
+    assert _keep(tmp_path, settings, name="state/settings.json") == Added(
+        "state/settings.json", cassette.COPIED, len(SETTINGS_1)
+    )
+    directory = tmp_path / "sessions" / ROOT / "raw" / ROOT / "rewritten" / "state" / "settings.json"
+    assert directory == Cassette(tmp_path / "sessions", ROOT).rewritten(ROOT, "state/settings.json")
+    assert _entries(directory) == [f"000001-{SHA_1}"]
+    version = directory / f"000001-{SHA_1}"
+    assert version.read_bytes() == SETTINGS_1
+    assert _mode(version) == 0o600
+    assert {_mode(path) for path in (directory, directory.parent, directory.parent.parent)} == {0o700}
+
+
+def test_a_file_that_is_as_its_newest_version_has_it_adds_nothing(tmp_path, settings):
+    _keep(tmp_path, settings)
+    assert _keep(tmp_path, settings) == Added("settings.json", cassette.UNCHANGED, 0)
+    assert _versions(tmp_path) == [f"000001-{SHA_1}"]
+
+
+def test_a_changed_file_is_kept_as_the_next_version_and_the_one_before_stays(tmp_path, settings):
+    _keep(tmp_path, settings)
+    settings.write_bytes(SETTINGS_2)
+    assert _keep(tmp_path, settings) == Added("settings.json", cassette.NEW_VERSION, len(SETTINGS_2))
+    assert _versions(tmp_path) == [f"000001-{SHA_1}", f"000002-{SHA_2}"]
+    first, second = Cassette(tmp_path / "sessions", ROOT).versions(ROOT, "settings.json")
+    assert (first.read_bytes(), second.read_bytes()) == (SETTINGS_1, SETTINGS_2)
+
+
+def test_a_file_changed_back_is_a_version_of_its_own(tmp_path, settings):
+    _keep(tmp_path, settings)
+    settings.write_bytes(SETTINGS_2)
+    _keep(tmp_path, settings)
+    settings.write_bytes(SETTINGS_1)
+    assert _keep(tmp_path, settings).outcome == cassette.NEW_VERSION
+    assert _versions(tmp_path) == [f"000001-{SHA_1}", f"000002-{SHA_2}", f"000003-{SHA_1}"]
+
+
+def test_versions_are_in_the_order_of_their_numbers_past_six_digits(tmp_path, settings):
+    directory = Cassette(tmp_path / "sessions", ROOT).rewritten(ROOT, "settings.json")
+    directory.mkdir(parents=True)
+    (directory / f"999999-{SHA_2}").write_bytes(SETTINGS_2)
+    assert _keep(tmp_path, settings).outcome == cassette.NEW_VERSION
+    assert _versions(tmp_path) == [f"999999-{SHA_2}", f"1000000-{SHA_1}"]
+
+
+def test_a_file_that_is_not_a_version_is_not_listed_as_one(tmp_path, settings):
+    _keep(tmp_path, settings)
+    directory = Cassette(tmp_path / "sessions", ROOT).rewritten(ROOT, "settings.json")
+    arabic_indic_two = "\u0660\u0660\u0660\u0660\u0660\u0662"
+    for stray in ("notes", f"000002-{SHA_2[:-1]}", f"2-{SHA_2}", f"000002-{SHA_2}.bak", f"{arabic_indic_two}-{SHA_2}"):
+        (directory / stray).write_bytes(b"")
+    (directory / f"000003-{SHA_2}").mkdir()
+    (directory / f"000004-{SHA_2}").symlink_to(directory / "notes")
+    assert _versions(tmp_path) == [f"000001-{SHA_1}"]
+
+
+def test_a_rewritten_file_s_name_is_given_back_as_it_is_stored(tmp_path, settings):
+    assert _keep(tmp_path, settings, name="state/./settings.json").name == "state/settings.json"
+    assert _versions(tmp_path, name="state/settings.json") == [f"000001-{SHA_1}"]
+
+
+def test_a_file_never_kept_has_no_versions(tmp_path):
+    assert Cassette(tmp_path / "sessions", ROOT).versions(ROOT, "settings.json") == []
+
+
+def test_keeping_a_version_leaves_nothing_else_in_the_cassette(tmp_path, settings):
+    _keep(tmp_path, settings)
+    _keep(tmp_path, settings)
+    assert _entries(tmp_path / "sessions" / ROOT) == [".lock", "blobs", "raw"]
+
+
+@pytest.mark.parametrize("name", ["", "..", "/etc/passwd", "../settings.json", None])
+def test_a_rewritten_file_with_a_name_that_could_lead_out_is_refused(tmp_path, settings, name):
+    with pytest.raises(CassetteError):
+        _keep(tmp_path, settings, name=name)
+    assert _entries(tmp_path / "sessions" / ROOT) == [".lock", "blobs", "raw"]
+    assert _entries(tmp_path / "sessions" / ROOT / "raw") == []
+
+
+def test_a_rewritten_file_that_is_not_there_adds_nothing(tmp_path, settings):
+    with pytest.raises(FileNotFoundError):
+        _keep(tmp_path, settings.with_name("missing.json"))
+    assert _entries(tmp_path / "sessions" / ROOT / "raw") == []
