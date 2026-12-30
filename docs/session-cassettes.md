@@ -9,10 +9,13 @@ Record a whole coding-agent session, play it back, and continue from any point i
 
 - **Record everything:** each prompt, reply and reasoning entry; each tool call with its
   arguments and result, MCP tools included; each permission decision; and the memory the agent
-  started with.
+  held.
 - **Play:** step through a recorded session in order.
 - **Fork:** start a new session from a chosen point of a recorded one, with the conversation
   and the memory as they were at that point.
+
+A cassette cannot hold all of that for every harness. What it does not hold is listed under
+[What a session cassette does not hold](#what-a-session-cassette-does-not-hold).
 
 Halley's existing cassettes record the model calls of an application and replay them in CI
 ([fixture format](fixture-format.md)). A session cassette records a session of a harness such as
