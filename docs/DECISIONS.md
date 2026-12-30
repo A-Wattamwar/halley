@@ -1473,3 +1473,10 @@ Python child process of the agent.
 **Tradeoff:** a pure replay that used to make an uncounted GET to the provider, such as a
 model listing, now fails. Limits are listed in `docs/fixture-format.md`, "Requests the shim
 does not see".
+
+### D58. The original `infra/` migrations are removed; git history is the reference.
+
+D24 left `infra/clickhouse/migrations/`, `infra/postgres/migrations/`, the Postgres seed and
+`infra/clickhouse/init/000_create_database.sh` in the repository as historical reference,
+unmounted. They are deleted. `db/` holds the migrations the stack runs; the originals are in
+the history before this change. `infra/redis/redis.conf` is still mounted and stays.
