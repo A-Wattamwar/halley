@@ -1,7 +1,8 @@
 # Session cassettes
 
-> **Design.** Nothing on this page is built. It says what will be built, in what order, and
-> what it will not do.
+> **Design.** No command on this page is built yet. The cassette's directory is, in
+> `sdk-py/halley_sdk/session/cassette.py`. The page says what will be built, in what order,
+> and what it will not do.
 
 ## Goal
 
