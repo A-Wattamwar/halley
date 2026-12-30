@@ -10,8 +10,9 @@
 # Jobs:
 #   rust   — per-crate build + clippy -D warnings + fmt --check + test
 #   node   — dashboard `npm ci && npm run build`; worker `npm ci && tsc --noEmit`
-#   parity — Python 3.13 + Rust: the D22 Python↔Rust canonical-hash parity test
-#            (the permanent guard against drift between sdk-py and halley-canonical)
+#   parity — Python 3.13 + Rust: the sdk-py tests, among them the D22 Python↔Rust
+#            canonical-hash parity test (the permanent guard against drift between
+#            sdk-py and halley-canonical)
 ##############################################################################
 
 name: Halley CI
@@ -142,5 +143,5 @@ jobs:
       - name: Install sdk-py + pytest
         run: pip install --quiet -e "sdk-py/[dev]"
 
-      - name: Run D22 parity test (the permanent drift guard)
-        run: python -m pytest sdk-py/tests/test_rust_parity.py -v
+      - name: Run the sdk-py tests, including the D22 parity test (the permanent drift guard)
+        run: python -m pytest sdk-py/tests -v
