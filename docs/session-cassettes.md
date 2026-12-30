@@ -213,9 +213,8 @@ does not depend on it.
   `record` before `fork` has written its entry, and the fork would get a cassette of its own.
 - **A file that only grows, cut or rewritten by its harness.** `record` adds nothing to its
   copy of such a file. How to bring in what the harness wrote in its place is open.
-- **Removing something from a cassette,** such as a credential. What is kept is only added
-  to, and one cassette holds a session with its forks. So the only removal today is to delete
-  the whole cassette, forks included.
+- **Removing one thing from a cassette and keeping the rest,** such as a credential. What is
+  kept is only added to, so the whole cassette has to go, forks included.
 
 ## Privacy
 
@@ -224,6 +223,11 @@ A recording holds everything typed or read in the session, credentials included.
 - Cassettes are written outside any repository, under `~/.halley/sessions/` or the directory
   named by `HALLEY_SESSIONS_DIR`.
 - Nothing is uploaded.
+- To remove what a recording holds, delete its cassette. That removes the session and every
+  fork recorded in it; a fork that got a cassette of its own has to be deleted too. The
+  harness's own log still holds the text, and while the hook runs, the next `record` brings
+  the session back from it. ATIF can mark a field as redacted in the events and the view, but
+  the text would still be in `raw/`, so that is not removal.
 - The fixtures in this repository's tests are written by hand. No recorded session is committed.
 
 ## Requirements
