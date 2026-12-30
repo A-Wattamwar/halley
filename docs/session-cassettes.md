@@ -76,6 +76,13 @@ command names those entries. What is kept is not touched, so nothing is lost and
 goes on adding to it. The way on is a correction: a new entry that names the event the old
 one now belongs to. The check reads corrections.
 
+Both files are made before either is put in place. If the adapter fails, or what it wrote
+is not ATIF events, or `atif` cannot make the view from them, neither is replaced and the
+command says why. Then the events file is put in place, and the view straight after it. A
+run stopped between the two, by a kill or by an error, leaves the new events beside the
+last view until a later run derives. What the adapter or `atif` reports without failing
+does not stop the files from being made; the command passes it on.
+
 These are git's techniques: content addressing, parent pointers and named references.
 
 | Git | Session cassette |
