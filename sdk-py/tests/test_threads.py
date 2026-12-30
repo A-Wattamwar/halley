@@ -129,3 +129,66 @@ def test_a_miss_in_the_main_thread_still_unwinds_the_agent(tmp_path):
     assert done.returncode == 78
     assert "finally ran" in done.stdout
     assert "exit handler ran" in done.stdout
+
+
+# ── A report that cannot be made ──────────────────────────────────────────
+#
+# An exception in a thread ends that thread alone, as `SystemExit` does. So the run has to end
+# from a thread even when the shim cannot say why. The shim prints when it loads, so each
+# script loads it before it takes the standard output away.
+
+# What the main thread writes if it is still there after the thread has ended.
+WENT_ON = "import os\nos.write(2, b'main thread continues')\n"
+
+
+def test_a_closed_standard_output_does_not_keep_the_run_alive(tmp_path):
+    done = _run(
+        "import halley_sdk.auto, sys\nsys.stdout.close()\n" + MISS_IN_A_THREAD + WENT_ON,
+        HALLEY_REPLAY=_fixture(tmp_path),
+    )
+
+    assert done.returncode == 78
+    assert "main thread continues" not in done.stderr
+    assert "I/O operation on closed file" in done.stderr
+
+
+def test_a_standard_output_that_nobody_reads_does_not_keep_the_run_alive(tmp_path):
+    done = _run(
+        "import halley_sdk.auto, os\n"
+        "read_end, write_end = os.pipe()\n"
+        "os.close(read_end)\n"
+        "os.dup2(write_end, 1)\n" + MISS_IN_A_THREAD + WENT_ON,
+        HALLEY_REPLAY=_fixture(tmp_path),
+    )
+
+    assert done.returncode == 78
+    assert "main thread continues" not in done.stderr
+    assert "BrokenPipeError" in done.stderr
+
+
+def test_a_report_that_fails_does_not_keep_the_run_alive(tmp_path):
+    """As when the hybrid cassette cannot be written."""
+    done = _run(
+        "import halley_sdk.auto\n"
+        "from halley_sdk import replayer\n"
+        "def fails():\n"
+        "    raise OSError('the report fails')\n"
+        "replayer._finish = fails\n" + MISS_IN_A_THREAD + WENT_ON,
+        HALLEY_REPLAY=_fixture(tmp_path),
+    )
+
+    assert done.returncode == 78
+    assert "REPLAY MISS at call #0" in done.stdout
+    assert "the report fails" in done.stderr
+    assert "main thread continues" not in done.stderr
+
+
+def test_nothing_to_report_on_does_not_keep_the_run_alive(tmp_path):
+    """The reason cannot be printed, and the standard error is closed too."""
+    done = _run(
+        "import halley_sdk.auto, sys\nsys.stdout.close()\nsys.stderr.close()\n" + MISS_IN_A_THREAD + WENT_ON,
+        HALLEY_REPLAY=_fixture(tmp_path),
+    )
+
+    assert done.returncode == 78
+    assert "main thread continues" not in done.stderr
