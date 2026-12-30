@@ -171,7 +171,26 @@ a separate Python package that Halley finds once it is installed. A plugin gives
   rewrites.
 - **An adapter** that turns the harness's files into ATIF events. It is an adapter for the `atif`
   package, so it also works with that package on its own. The `atif` package ships adapters for
-  other harnesses, among them Claude Code, Codex CLI and Cursor.
+  other harnesses, among them Claude Code, Codex CLI and Cursor. Halley calls it once for each
+  session of a cassette, through `import_path`, the call by which an `atif` adapter reads a
+  path. The adapters `atif` ships do not have that call, so a plugin for one of their
+  harnesses adds it. The adapter is given four things:
+  - a directory that holds the session's files as the harness keeps them, each under the
+    name it has in its session, and a file the harness rewrites as its newest version. The
+    files are the cassette's own under other names, so the adapter reads them and does not
+    write to them. Halley compares each file's size, modification time and mode before and
+    after the call, and stops if one differs;
+  - a file to write the session's events to. It has to open with the line that says it
+    holds ATIF events and then hold one JSON object on each line, not compressed. That is
+    less than `atif` reads, because the sessions' events are joined into one file;
+  - the session's id, in `options.session_id`;
+  - which version of each rewritten file it was given, in
+    `options.adapter_options["halley.versions"]`: by the file's name, the version's `number`
+    and its `sha256`. An event made from such a file names the version with them. Its id
+    stays what it was at the version before, so an entry that names it still finds it.
+
+  In one events file a trajectory's id is its own, so the trajectories of a session have
+  ids that no other session of the cassette uses. Halley stops if two sessions share one.
 - **The memory:** which files to snapshot, when the harness reads them, and what memory the
   session held at an event.
 - **A launcher** that fixes the id of a new session and starts it from a fork point.
