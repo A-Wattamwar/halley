@@ -6,26 +6,35 @@ A cassette is a directory named by the id of its root session, in the sessions d
       raw/              the harness's own files of each session
       blobs/sha256/     files read from disk, stored by content
 
+A file read from disk is stored once, under the SHA-256 of its content, at
+`blobs/sha256/<first two hex digits>/<64 hex digits>`. That is where ATIF's archive layout
+puts a blob. A blob is never replaced.
+
 A recording holds everything typed or read in the session, so only the user who recorded may
-read it: every directory made here has mode 700, whatever the umask is. And a cassette inside a
-git work tree is refused unless git ignores it; `refuse_work_tree` says which trees it sees.
+read it: every directory made here has mode 700 and every file mode 600, whatever the umask
+is. And a cassette inside a git work tree is refused unless git ignores it;
+`refuse_work_tree` says which trees it sees.
 
 `.lock`, in the cassette's directory, is an empty file. A writer holds a lock on it, so that
 one writes at a time.
 
-No harness is known here. Stdlib only, POSIX only.
+No harness is known here. Stdlib only. POSIX only, and on a file system that has hard links.
 """
 
 import contextlib
 import fcntl
+import hashlib
 import os
 import re
 import subprocess
+import tempfile
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import BinaryIO, Iterator, Optional, Tuple
 
 # One path component that is not hidden and cannot be taken for an option.
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_CHUNK = 1 << 20
 
 
 class CassetteError(Exception):
@@ -79,6 +88,30 @@ def _make_dir(directory: Path) -> None:
             continue  # another process made it first
         # mkdir takes the umask's bits away from the mode; this puts them back.
         os.chmod(path, 0o700)
+
+
+def _private_copy(source: BinaryIO, directory: Path) -> Tuple[Path, str, int]:
+    """Copy the rest of `source` into a new file in `directory`, with mode 600.
+
+    Returns the file, the SHA-256 of what it holds, and its size. The file's name begins with
+    `.tmp-`: the caller links it under the name it is to have and removes this one. So a file
+    is under its own name only once it is whole.
+    """
+    descriptor, name = tempfile.mkstemp(dir=directory, prefix=".tmp-")
+    try:
+        with os.fdopen(descriptor, "wb") as copy:
+            os.fchmod(copy.fileno(), 0o600)
+            digest, size = hashlib.sha256(), 0
+            for chunk in iter(lambda: source.read(_CHUNK), b""):
+                digest.update(chunk)
+                copy.write(chunk)
+                size += len(chunk)
+            copy.flush()
+            os.fsync(copy.fileno())
+    except BaseException:
+        os.unlink(name)
+        raise
+    return Path(name), digest.hexdigest(), size
 
 
 def _git(*arguments: str, directory: Optional[Path] = None) -> Optional["subprocess.CompletedProcess[str]"]:
@@ -157,6 +190,12 @@ class Cassette:
     def __init__(self, sessions: Path, root_session_id: str):
         self.directory = Path(sessions) / _session_id(root_session_id)
 
+    def blob(self, sha256: str) -> Path:
+        """Where the blob with this SHA-256 is, or would be."""
+        if not isinstance(sha256, str) or not _SHA256.fullmatch(sha256):
+            raise CassetteError(f"{sha256!r} is not a SHA-256 as 64 lowercase hex digits")
+        return self.directory / "blobs" / "sha256" / sha256[:2] / sha256
+
     @contextlib.contextmanager
     def writing(self) -> Iterator["Writer"]:
         """Make the cassette's directories if they are missing, and give the means to add to it.
@@ -186,3 +225,26 @@ class Writer:
 
     def __init__(self, cassette: Cassette):
         self.cassette = cassette
+
+    def _keep(self, held: Path, kept: Path) -> None:
+        """Give the whole file `held` the name `kept`, unless a file has that name already."""
+        try:
+            _make_dir(kept.parent)
+            # A link, not a rename: a rename would replace a file that is there.
+            try:
+                os.link(held, kept)
+            except FileExistsError:
+                # A file of that name is the same content. Anything else there is in the way.
+                if kept.is_symlink() or not kept.is_file():
+                    raise
+        finally:
+            os.unlink(held)
+
+    def put_blob(self, source: BinaryIO) -> str:
+        """Store the rest of `source` by its content, and return its SHA-256.
+
+        Content the cassette already holds keeps the file it has.
+        """
+        held, sha256, _ = _private_copy(source, self.cassette.directory)
+        self._keep(held, self.cassette.blob(sha256))
+        return sha256

@@ -4,6 +4,8 @@ Every file a test adds is written by the test. No recorded session is read.
 """
 
 import fcntl
+import hashlib
+import io
 import os
 import stat
 import subprocess
@@ -468,3 +470,96 @@ def test_a_link_where_the_lock_file_would_be_is_not_followed(tmp_path):
         with Cassette(tmp_path, ROOT).writing():
             pass
     assert (outside.read_text(), _mode(outside)) == ("as it was", 0o640)
+
+
+# ── Files read from disk, stored by content ───────────────────────────────
+
+MEMORY = b"Rules the agent was given.\n"
+MEMORY_SHA256 = hashlib.sha256(MEMORY).hexdigest()
+
+
+def _entries(directory) -> list:
+    return sorted(path.name for path in directory.iterdir())
+
+
+@pytest.mark.parametrize("mask", [0o000, 0o777])
+def test_a_blob_is_stored_under_its_sha256_and_is_private(tmp_path, umask, mask):
+    umask(mask)
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        sha256 = writer.put_blob(io.BytesIO(MEMORY))
+    blob = tmp_path / ROOT / "blobs" / "sha256" / MEMORY_SHA256[:2] / MEMORY_SHA256
+    assert sha256 == MEMORY_SHA256
+    assert blob == Cassette(tmp_path, ROOT).blob(MEMORY_SHA256)
+    assert blob.read_bytes() == MEMORY
+    assert _mode(blob) == 0o600
+    assert _mode(blob.parent) == 0o700
+
+
+def test_content_longer_than_one_read_is_stored_whole(tmp_path, monkeypatch):
+    monkeypatch.setattr(cassette, "_CHUNK", 4)
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        sha256 = writer.put_blob(io.BytesIO(MEMORY))
+    assert Cassette(tmp_path, ROOT).blob(sha256).read_bytes() == MEMORY
+
+
+def test_content_with_nothing_in_it_is_stored(tmp_path):
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        sha256 = writer.put_blob(io.BytesIO(b""))
+    assert sha256 == hashlib.sha256(b"").hexdigest()
+    assert Cassette(tmp_path, ROOT).blob(sha256).read_bytes() == b""
+
+
+def test_content_the_cassette_holds_keeps_the_file_it_has(tmp_path):
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        writer.put_blob(io.BytesIO(MEMORY))
+        blob = Cassette(tmp_path, ROOT).blob(MEMORY_SHA256)
+        before = os.stat(blob)
+        assert writer.put_blob(io.BytesIO(MEMORY)) == MEMORY_SHA256
+        after = os.stat(blob)
+    assert (after.st_ino, after.st_mtime_ns, after.st_nlink) == (before.st_ino, before.st_mtime_ns, 1)
+    assert _entries(blob.parent) == [MEMORY_SHA256]
+
+
+def test_storing_a_blob_leaves_nothing_else_in_the_cassette(tmp_path):
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        writer.put_blob(io.BytesIO(MEMORY))
+    assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+    assert _entries(tmp_path / ROOT / "blobs" / "sha256") == [MEMORY_SHA256[:2]]
+
+
+@pytest.mark.parametrize("in_the_way", ["a directory", "a pipe", "a link to the same content", "a link to nothing"])
+def test_something_else_under_a_blob_s_name_is_an_error(tmp_path, in_the_way):
+    blob = Cassette(tmp_path, ROOT).blob(MEMORY_SHA256)
+    blob.parent.mkdir(parents=True)
+    if in_the_way == "a directory":
+        blob.mkdir()
+    elif in_the_way == "a pipe":
+        os.mkfifo(blob)
+    else:
+        blob.symlink_to(tmp_path / "elsewhere")
+        if in_the_way == "a link to the same content":
+            (tmp_path / "elsewhere").write_bytes(MEMORY)
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        with pytest.raises(FileExistsError):
+            writer.put_blob(io.BytesIO(MEMORY))
+    assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+
+
+def test_a_source_that_fails_part_way_leaves_nothing(tmp_path):
+    class Failing(io.BytesIO):
+        def read(self, size=-1):
+            if self.tell():
+                raise OSError("the read fails")
+            return super().read(4)
+
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        with pytest.raises(OSError, match="the read fails"):
+            writer.put_blob(Failing(MEMORY))
+    assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+    assert _entries(tmp_path / ROOT / "blobs" / "sha256") == []
+
+
+@pytest.mark.parametrize("sha256", ["", "abc", MEMORY_SHA256.upper(), MEMORY_SHA256 + "0", "../" + MEMORY_SHA256[3:], None])
+def test_only_a_sha256_names_a_blob(tmp_path, sha256):
+    with pytest.raises(CassetteError):
+        Cassette(tmp_path, ROOT).blob(sha256)
