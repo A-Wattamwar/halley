@@ -1524,3 +1524,26 @@ catch the interrupt or handle the signal itself.
 
 **Tradeoff:** from a thread, the agent's `finally` blocks and exit handlers do not run. The
 calls served before the miss are already on disk (D59).
+
+### D61. One process writes a recording's fixture: the first to load the shim.
+
+Every Python process the agent starts loads the shim in record mode too. Each that captured a
+call wrote the whole fixture when it exited, so the fixture held the calls of the last one to
+exit (#16). With no slug given, each wrote a fixture of its own.
+
+The first process of a recording now makes a private directory for the calls and puts its path
+and its own pid in the environment, `HALLEY_RECORD_CALLS` and `HALLEY_RECORD_FIRST`, which the
+processes it starts inherit. Each process appends the calls it captures to a file of its own
+there, as D59 does for a replay. The first process writes the fixture from all of them when it
+exits, in the order of D59, and removes the directory. A process that replaces itself with
+`exec` keeps its pid, so it is still the first.
+
+Set aside: every process merging its calls into the fixture when it exits. That needs a lock
+between processes, and loses the calls of a process that leaves without its exit handlers, such
+as a forked child that ends with `os._exit`. Also set aside: the CLI writing the fixture after the agent exits. The
+shim is used without the CLI too, and would then write nothing.
+
+**Tradeoff:** a call made after the first process has exited is not recorded. If the first
+process is killed, no fixture is written and its directory of calls stays in the temporary
+directory. Two Python processes that a launcher which is not Python starts are two recordings,
+as before.
