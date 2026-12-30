@@ -7,7 +7,8 @@ Patches `send` on the sync and async clients of httpx and httpx2 (see
 Pure mode (default):
   On each intercepted call, computes D22 match_key, looks up the cassette
   via ordinal per-key cursor. HIT → synthetic response, no network call.
-  MISS → sys.exit(78) with a clear error. $0 cost guaranteed.
+  MISS → the run ends with exit 78 and a clear error, whichever thread made the
+  call. $0 cost guaranteed.
   Any other request to a provider host through a patched client is a MISS
   too. Name resolution of a provider host is refused, so a request from a
   library the shim does not patch fails before it connects.
@@ -26,6 +27,7 @@ import json
 import os
 import socket
 import sys
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -153,13 +155,32 @@ def _is_provider_host(host: Any) -> bool:
     return host == "api.openai.com" or host.endswith(".openai.azure.com")
 
 
+def _end_run(status: int) -> None:
+    """End the run with `status`, whichever thread found the reason to.
+
+    In the main thread this is `sys.exit`: the agent's `finally` blocks and exit handlers run.
+    In any other thread `SystemExit` ends that thread alone. The run would carry on without
+    the answer and exit 0, or wait for the thread for ever. So the process is ended at once
+    from there: the standard streams are flushed, and nothing else of the agent's runs.
+    """
+    _finish()
+    if threading.current_thread() is threading.main_thread():
+        sys.exit(status)
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            # A stream that is closed, or is not there, must not keep the run alive.
+            pass
+    os._exit(status)
+
+
 def _fail_pure(reason: str) -> None:
     """End a pure replay on a provider request the cassette cannot answer."""
     msg = f"[halley-shim] REPLAY MISS at call #{_call_index}: {reason}. Pure mode — failing."
     print(msg, flush=True)
     _miss_errors.append(msg)
-    _finish()
-    sys.exit(78)
+    _end_run(78)
 
 
 def _check_irreversible_tool(request_body: dict) -> None:
@@ -177,8 +198,7 @@ def _check_irreversible_tool(request_body: dict) -> None:
             )
             print(msg, flush=True)
             _miss_errors.append(msg)
-            _finish()
-            sys.exit(79)  # EX_DATAERR-adjacent, distinct from pure-miss (78)
+            _end_run(79)  # EX_DATAERR-adjacent, distinct from pure-miss (78)
 
 
 def _keep(entry: dict) -> None:
