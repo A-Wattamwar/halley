@@ -1,24 +1,32 @@
-"""Deriving a cassette's events file from the files it keeps.
+"""Deriving a cassette's events file and its view from the files it keeps.
 
     <root session id>/
       session.atif-e.jsonl    derived: ATIF v2.0 events, in order
+      session.atif.jsonl      derived: a view of the events, steps with their tool actions
 
 The events file is made from `raw/` by an adapter of the `atif` package, the one for the
 harness whose sessions the cassette holds. Each session the cassette keeps files of is staged
 as its harness keeps it (`halley_sdk.session.stage`), and the adapter turns the staged
 directory into events. The root session's events come first, then each other session's, in
-the order of the session ids.
+the order of the session ids. The view is made from the events file by `atif`'s consolidation.
 
-The file is made whole, from everything kept, each time. It is written in a directory of the
-writer's own and given its name in the cassette only once it is whole, so a reader finds the
-last file or the new one and never a part of one. If it cannot be made, the last one stays.
+Both files are made whole, from everything kept, each time. They are written in a directory
+of the writer's own and given their names in the cassette only once both are whole, so a
+reader never finds a part of a file. If either cannot be made, the last two stay. The events
+file is put in place first and the view straight after it, so for a moment a reader that
+does not hold the cassette can find the new events beside the last view. A writer stopped
+between the two, by a kill or by an error of the second rename, leaves them so until a
+later run derives. Such an error comes out as the `OSError` it is.
+
+`atif` reads an events file with limits of its own: by default 16 MiB a line and 512 MiB a
+file. A cassette whose events pass one cannot be derived until the limit is raised.
 
 What the adapter writes is copied line for line, and no line is changed. Two kinds of line
 are left out: the opening line of each session's events after the first, since a file has
 one, and a blank line. A later opening line is not compared with the first. A last line
 without its end is given one.
 
-No harness is known here. Needs the `atif` package, and so Python 3.12.
+No harness is known here. Needs the `atif` package with its `pydantic` extra, and so Python 3.12.
 """
 
 import contextlib
@@ -28,31 +36,35 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO, Dict, Iterator, List, Tuple
 
+import atif
 from atif.adapters import ConvertOptions
 
 from .cassette import Cassette, CassetteError, Writer, _make_dir
 from .stage import stage
 
 EVENTS = "session.atif-e.jsonl"
+VIEW = "session.atif.jsonl"
 
 
 class DeriveError(CassetteError):
-    """The events file could not be made. The one the cassette has, if any, stays as it is."""
+    """The events file and the view could not be made. The ones the cassette has, if any, stay as they are."""
 
 
 @dataclass(frozen=True)
 class Derived:
-    """What deriving made: the events file, and what the adapter reported while making it.
+    """What deriving made: the events file, the view, and what was reported while making them.
 
-    `findings` are `atif` findings. None of them stopped the file from being made.
+    `findings` are `atif` findings: the adapter's, then those of reading the events and of
+    consolidating them. None of them stopped the files from being made.
     """
 
     events: Path
+    view: Path
     findings: Tuple[Any, ...]
 
 
 def derive(writer: Writer, adapter: Any) -> Derived:
-    """Make the cassette's events file anew from the files it keeps, and put it in place.
+    """Make the cassette's events file and its view anew from the files it keeps, and put them in place.
 
     `adapter` is an `atif` adapter that reads a directory: it has
     `import_path(source, destination, *, options)`. It is called once for each session, with
@@ -60,8 +72,9 @@ def derive(writer: Writer, adapter: Any) -> Derived:
     `options.session_id`. The staged directory is named by the session's id. Its files are
     the cassette's own under other names, so the adapter must not write to them.
 
-    Raises `DeriveError` if the cassette holds no session's files, if the adapter fails, or
-    if what it wrote is not an ATIF events file. The events file the cassette had then stays.
+    Raises `DeriveError` if the cassette holds no session's files, if the adapter fails, if
+    what it wrote is not an ATIF events file, or if `atif` cannot make the view from it. The
+    events file and the view the cassette had then stay.
     """
     cassette = writer.cassette
     root = cassette.directory.name
@@ -75,8 +88,23 @@ def derive(writer: Writer, adapter: Any) -> Derived:
             for session_id in sessions:
                 converted = _convert(adapter, cassette, session_id, work, findings)
                 _copy_records(converted, merged, session_id, with_opening=session_id == sessions[0])
+        view = work / VIEW
+        try:
+            read: List[Any] = []
+            document = atif.load(events, on_finding=read.append)
+            findings.extend(read)
+            # Every line of the events file is whole. So when `atif` says it dropped the last
+            # one as cut short, it could not read a line that the file holds.
+            if any(finding.rule_id == "reader-truncated-tail" for finding in read):
+                raise DeriveError("`atif` could not read the last line of the events, so the view would lack it")
+            consolidated = atif.consolidate(document, on_finding=findings.append)
+            with _private(view) as file:
+                atif.dump(consolidated, file)
+        except atif.AtifError as error:
+            raise DeriveError(f"the view could not be made from the events: {error}") from error
         os.replace(events, cassette.directory / EVENTS)
-    return Derived(cassette.directory / EVENTS, tuple(findings))
+        os.replace(view, cassette.directory / VIEW)
+    return Derived(cassette.directory / EVENTS, cassette.directory / VIEW, tuple(findings))
 
 
 def _convert(adapter: Any, cassette: Cassette, session_id: str, work: Path, findings: List[Any]) -> Path:

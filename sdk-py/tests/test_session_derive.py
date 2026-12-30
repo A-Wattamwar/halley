@@ -1,4 +1,4 @@
-"""Deriving a cassette's events file from the files it keeps.
+"""Deriving a cassette's events file and its view from the files it keeps.
 
 The harness here is made up. Its session is a directory with `log.jsonl`, each line of which
 is an ATIF event written by hand, and its adapter is in this file. No harness is named and no
@@ -21,7 +21,7 @@ from atif.findings import Finding, Severity
 from halley_sdk.session import cassette
 from halley_sdk.session import derive as derive_module
 from halley_sdk.session.cassette import Cassette
-from halley_sdk.session.derive import EVENTS, Derived, DeriveError, derive
+from halley_sdk.session.derive import EVENTS, VIEW, Derived, DeriveError, derive
 
 ROOT = "0b7f6a52-1c3e-4d8a-9f60-2e5d7c8b9a10"
 # Two more sessions of the cassette: one whose id sorts before the root's, one after.
@@ -80,6 +80,11 @@ class MadeUp:
         self.calls.append((source, files, options))
         atif.write_raw_records(_records(options.session_id, files["log.jsonl"]), destination)
         return ConvertResult(records_written=1, findings=self.findings)
+
+
+# A cassette once it has been derived, and one that never was.
+DERIVED = [".lock", "blobs", "raw", EVENTS, VIEW]
+NOT_DERIVED = [".lock", "blobs", "raw"]
 
 
 def _mode(path) -> int:
@@ -180,7 +185,7 @@ def umask():
 def test_deriving_leaves_nothing_else_in_the_cassette(held, record):
     record(PROMPT)
     _derive(held)
-    assert _entries(held.directory) == [".lock", "blobs", "raw", EVENTS]
+    assert _entries(held.directory) == DERIVED
 
 
 def test_the_events_file_is_made_anew_from_everything_kept_each_time(held, record):
@@ -189,7 +194,7 @@ def test_the_events_file_is_made_anew_from_everything_kept_each_time(held, recor
     record(PROMPT + REPLY + PROMPT_2)
     derived = _derive(held)
     assert derived.events.read_bytes() == b"".join(_lines(_records(ROOT, PROMPT + REPLY + PROMPT_2)))
-    assert _entries(held.directory) == [".lock", "blobs", "raw", EVENTS]
+    assert _entries(held.directory) == DERIVED
 
 
 def test_deriving_changes_nothing_that_is_kept(held, record):
@@ -258,7 +263,7 @@ def test_a_cassette_that_holds_no_root_session_is_derived_from_the_sessions_it_h
 def test_a_cassette_that_holds_no_session_has_nothing_to_derive_from(held):
     with pytest.raises(DeriveError, match="holds no session's files"):
         _derive(held)
-    assert _entries(held.directory) == [".lock", "blobs", "raw"]
+    assert _entries(held.directory) == NOT_DERIVED
 
 
 class Failing(MadeUp):
@@ -324,24 +329,25 @@ CANNOT_IDS = [
 
 
 @pytest.mark.parametrize("adapter, message", CANNOT, ids=CANNOT_IDS)
-def test_when_the_events_cannot_be_made_the_last_file_stays_and_nothing_is_left(held, record, adapter, message):
+def test_when_the_events_cannot_be_made_the_last_files_stay_and_nothing_is_left(held, record, adapter, message):
     record(PROMPT)
     record(PROMPT_2, session_id=AFTER)
-    last = _derive(held).events.read_bytes()
+    last = _derive(held)
+    last = (last.events.read_bytes(), last.view.read_bytes())
     record(PROMPT + REPLY)
     with pytest.raises(DeriveError, match=message):
         _derive(held, adapter)
-    assert (held.directory / EVENTS).read_bytes() == last
-    assert _entries(held.directory) == [".lock", "blobs", "raw", EVENTS]
+    assert ((held.directory / EVENTS).read_bytes(), (held.directory / VIEW).read_bytes()) == last
+    assert _entries(held.directory) == DERIVED
 
 
 @pytest.mark.parametrize("adapter, message", CANNOT, ids=CANNOT_IDS)
-def test_when_the_first_events_cannot_be_made_there_is_no_events_file(held, record, adapter, message):
+def test_when_the_first_events_cannot_be_made_there_is_no_events_file_and_no_view(held, record, adapter, message):
     record(PROMPT)
     record(PROMPT_2, session_id=AFTER)
     with pytest.raises(DeriveError, match=message):
         _derive(held, adapter)
-    assert _entries(held.directory) == [".lock", "blobs", "raw"]
+    assert _entries(held.directory) == NOT_DERIVED
 
 
 def test_a_failure_of_the_adapter_is_given_as_the_cause(held, record):
@@ -397,3 +403,179 @@ def test_a_blank_line_of_the_adapter_s_is_left_out(held, record):
     lines = _lines(_records(ROOT, PROMPT))
     derived = _derive(held, Writing(lines[0] + b"\n" + lines[1] + b"  \n" + lines[2] + b"\n"))
     assert derived.events.read_bytes() == b"".join(lines)
+
+
+# ── The view ──────────────────────────────────────────────────────────────
+
+
+def _steps(view) -> list:
+    """Each step of a view, in the order of the file: its trajectory, who it is from, and its text."""
+    records = [json.loads(line) for line in view.read_bytes().splitlines()]
+    return [
+        (record["trajectory_id"], record["step"]["source"], record["step"]["content"][0]["text"])
+        for record in records
+        if record["type"] == "step"
+    ]
+
+
+def test_the_view_holds_the_session_s_steps_in_order(held, record):
+    record(PROMPT + REPLY + PROMPT_2)
+    derived = _derive(held)
+    assert derived.view == held.directory / "session.atif.jsonl" == held.directory / VIEW
+    assert _steps(derived.view) == [(ROOT, "user", "hello"), (ROOT, "agent", "hello to you"), (ROOT, "user", "and then")]
+    assert atif.validate(derived.view) == []
+
+
+def test_the_view_is_what_atif_makes_of_the_events_file(held, record):
+    record(PROMPT + REPLY)
+    record(PROMPT_2, session_id=AFTER)
+    derived = _derive(held)
+    assert derived.view.read_bytes() == atif.dumps(atif.consolidate(atif.load(derived.events)))
+
+
+@pytest.mark.parametrize("mask", [0o000, 0o777])
+def test_the_view_is_private_whatever_the_umask(held, record, umask, mask):
+    record(PROMPT)
+    umask(mask)
+    assert _mode(_derive(held).view) == 0o600
+
+
+def test_the_view_is_made_anew_with_the_events_file(held, record):
+    record(PROMPT)
+    _derive(held)
+    record(PROMPT + REPLY)
+    assert _steps(_derive(held).view) == [(ROOT, "user", "hello"), (ROOT, "agent", "hello to you")]
+
+
+def test_each_session_of_the_cassette_is_a_trajectory_of_the_view(held, record):
+    record(PROMPT)
+    record(REPLY, session_id=BEFORE)
+    record(PROMPT_2, session_id=AFTER)
+    assert _steps(_derive(held).view) == [(ROOT, "user", "hello"), (BEFORE, "agent", "hello to you"), (AFTER, "user", "and then")]
+
+
+class Unsound(MadeUp):
+    """An adapter whose records are JSON objects that `atif` cannot read as events."""
+
+    def import_path(self, source, destination, *, options=None):
+        records = _records(options.session_id, PROMPT)
+        del records[-1]["event"]["event_id"]
+        atif.write_raw_records(records, destination)
+        return ConvertResult()
+
+
+def test_when_the_view_cannot_be_made_the_last_files_stay_and_nothing_is_left(held, record):
+    record(PROMPT)
+    last = _derive(held)
+    last = (last.events.read_bytes(), last.view.read_bytes())
+    record(PROMPT + REPLY)
+    with pytest.raises(DeriveError, match="the view could not be made from the events") as raised:
+        _derive(held, Unsound())
+    assert isinstance(raised.value.__cause__, atif.AtifError)
+    assert ((held.directory / EVENTS).read_bytes(), (held.directory / VIEW).read_bytes()) == last
+    assert _entries(held.directory) == DERIVED
+
+
+def test_a_failure_of_atif_that_is_not_one_of_reading_a_record_is_a_failure_to_derive_too(held, record):
+    record(PROMPT)
+    lines = _lines(_records(ROOT, PROMPT))
+    later = lines[0].replace(b"ATIF-v2.0", b"ATIF-v9.0")
+    assert later != lines[0]
+    with pytest.raises(DeriveError, match="the view could not be made from the events") as raised:
+        _derive(held, Writing(later + b"".join(lines[1:])))
+    assert type(raised.value.__cause__) is atif.UnsupportedVersionError
+    assert _entries(held.directory) == NOT_DERIVED
+
+
+# A line that Python reads as JSON and `atif` does not: it begins with a byte order mark, or
+# holds half of a surrogate pair as raw bytes. As the last line, `atif` drops it with a warning.
+UNREADABLE_TO_ATIF = [
+    b"\xef\xbb\xbf" + _lines(_records(ROOT, PROMPT + REPLY))[-1],
+    _lines(_records(ROOT, PROMPT + REPLY))[-1].replace(b"hello to you", b"hello \xed\xa0\x80"),
+]
+
+
+@pytest.mark.parametrize("last", UNREADABLE_TO_ATIF, ids=["a-byte-order-mark", "half-a-surrogate-pair"])
+def test_a_last_line_that_atif_cannot_read_stops_deriving(held, record, last):
+    record(PROMPT)
+    before = _derive(held)
+    before = (before.events.read_bytes(), before.view.read_bytes())
+    json.loads(last)
+    with pytest.raises(DeriveError, match="could not read the last line of the events"):
+        _derive(held, Writing(b"".join(_lines(_records(ROOT, PROMPT + REPLY))[:-1]) + last))
+    assert ((held.directory / EVENTS).read_bytes(), (held.directory / VIEW).read_bytes()) == before
+    assert _entries(held.directory) == DERIVED
+
+
+def test_an_adapter_s_own_finding_of_a_cut_last_line_does_not_stop_deriving(held, record):
+    record(PROMPT)
+    found = Finding("reader-truncated-tail", Severity.WARNING, "the harness's own log ends in a line cut short")
+    derived = _derive(held, MadeUp(findings=[found]))
+    assert derived.findings == (found,)
+    assert _steps(derived.view) == [(ROOT, "user", "hello")]
+
+
+def test_an_error_of_the_second_rename_comes_out_as_it_is_and_leaves_the_new_events_beside_the_last_view(held, record):
+    record(PROMPT)
+    last = _derive(held).view.read_bytes()
+    record(PROMPT + REPLY)
+    # A directory where the view goes: a file cannot be renamed onto it.
+    os.rename(held.directory / VIEW, held.directory / "the-last-view")
+    (held.directory / VIEW).mkdir()
+    with pytest.raises(IsADirectoryError) as raised:
+        _derive(held)
+    assert not isinstance(raised.value, DeriveError)
+    assert (held.directory / EVENTS).read_bytes() == b"".join(_lines(_records(ROOT, PROMPT + REPLY)))
+    assert (held.directory / "the-last-view").read_bytes() == last
+    assert _entries(held.directory) == sorted(DERIVED + ["the-last-view"])
+    # A later run derives.
+    (held.directory / VIEW).rmdir()
+    assert _steps(_derive(held).view) == [(ROOT, "user", "hello"), (ROOT, "agent", "hello to you")]
+
+
+def test_when_atif_reads_the_events_and_cannot_make_the_view_of_them_the_last_files_stay(held, record, monkeypatch):
+    record(PROMPT)
+    last = _derive(held)
+    last = (last.events.read_bytes(), last.view.read_bytes())
+    record(PROMPT + REPLY)
+
+    def cannot(*arguments, **more):
+        raise atif.AtifError("the events cannot be consolidated")
+
+    monkeypatch.setattr(atif, "consolidate", cannot)
+    with pytest.raises(DeriveError, match="the view could not be made from the events: the events cannot be consolidated"):
+        _derive(held)
+    assert ((held.directory / EVENTS).read_bytes(), (held.directory / VIEW).read_bytes()) == last
+    assert _entries(held.directory) == DERIVED
+
+
+def test_when_the_first_view_cannot_be_made_there_is_no_events_file_either(held, record):
+    record(PROMPT)
+    with pytest.raises(DeriveError, match="the view could not be made from the events"):
+        _derive(held, Unsound())
+    assert _entries(held.directory) == NOT_DERIVED
+
+
+def test_what_reading_and_consolidating_reported_is_given_back_after_the_adapter_s(held, record):
+    record(PROMPT)
+    found = Finding("made-up-odd-line", Severity.WARNING, "a line the adapter could not map")
+
+    class Odd(MadeUp):
+        """An adapter that writes a record of a type `atif` does not know, and the prompt twice."""
+
+        def import_path(self, source, destination, *, options=None):
+            records = _records(options.session_id, PROMPT + PROMPT)
+            atif.write_raw_records(records[:2] + [{"type": "made-up", "note": "x"}] + records[2:], destination)
+            return ConvertResult(findings=(found,))
+
+    derived = _derive(held, Odd())
+    assert derived.findings[0] == found
+    # `atif` leaves the record it does not know out of the view, and keeps one of the two prompts.
+    assert [(finding.rule_id, finding.severity) for finding in derived.findings[1:]] == [
+        ("reader-skipped-unknown-record", Severity.INFO),
+        ("consolidation-duplicate-event-id", Severity.WARNING),
+    ]
+    assert _steps(derived.view) == [(ROOT, "user", "hello")]
+    # The events file still holds every line the adapter wrote.
+    assert len(derived.events.read_bytes().splitlines()) == 5
+    assert _entries(held.directory) == DERIVED
