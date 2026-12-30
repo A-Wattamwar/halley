@@ -24,23 +24,38 @@ A directory, one per session:
 
 ```
 <session id>/
-  session.atif-e.jsonl    the record: ATIF v2.0 events, appended in order
-  session.atif.jsonl      a view: steps with their tool actions, rebuilt from the record
-  raw/                    the harness's own log files, byte for byte
-  blobs/sha256/<digest>   content-addressed bytes: memory files, large outputs
+  raw/                    kept: the harness's own log files, byte for byte
+  blobs/sha256/<digest>   kept: content-addressed bytes: memory files, large outputs
+  halley.jsonl            kept: Halley's own entries, such as memory snapshots and savepoints
+  session.atif-e.jsonl    derived: ATIF v2.0 events, in order
+  session.atif.jsonl      derived: a view of the events, steps with their tool actions
 ```
 
 The format is the [Agent Trajectory Interchange Format](https://github.com/harbor-framework/atif),
 an open format for agent runs, read and written with its `atif` Python package. Halley adds
 only what ATIF leaves open, as extension records under its own namespace.
 
-Three rules:
+Four rules:
 
-- **The record is never rewritten.** A correction is a new record that points at the one it
-  corrects.
-- **Every event that comes from a line of the log names it**, by line number and digest. If
-  the mapping improves, the record is rebuilt from `raw/`.
+- **What is kept is never rewritten.** `raw/`, `blobs/` and `halley.jsonl` are only added to.
+  A correction to one of Halley's entries is a new entry that points at the one it corrects.
+- **What is derived can be derived again.** The events file is made from `raw/` by the
+  plugin's adapter, with Halley's entries placed in it as extension records. The view is made
+  from the events. Neither holds anything that is not in what is kept, so when the mapping
+  improves, both are made again. `record` derives them each time it has added something.
+- **An event is named the same way every time.** An event that comes from a line of a log
+  names that line, by file, line number and digest. An adapter makes the id of an event, and
+  of a trajectory, from what the log holds for it, such as the line's own id, and not from
+  the order in which it was read. So an id is the same however much the log has grown since,
+  in this version of the adapter and in later ones. An entry of Halley's names its event by
+  trajectory id and event id.
 - **Bytes are stored once**, under the SHA-256 of their content.
+
+Deriving is checked before it replaces anything. If an entry of Halley's would name an event
+that is no longer there, the new events file is not put in place, the last one stays, and the
+command names those entries. What is kept is not touched, so nothing is lost and `record`
+goes on adding to it. The way on is a correction: a new entry that names the event the old
+one now belongs to. The check reads corrections.
 
 These are git's techniques: content addressing, parent pointers and named references.
 
@@ -50,7 +65,7 @@ These are git's techniques: content addressing, parent pointers and named refere
 | Commit with a parent | An event after the one before it; a fork that names the event it left from |
 | Branch | A fork: an ATIF trajectory with a parent trajectory |
 | Tag | A savepoint: a name and a note on one event |
-| History is not rewritten | The record is append-only |
+| History is not rewritten | What is kept is only added to |
 
 ## Memory
 
