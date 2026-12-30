@@ -1,7 +1,8 @@
 # Session cassettes
 
-> **Design.** Nothing on this page is built. It says what will be built, in what order, and
-> what it will not do.
+> **Design.** No command on this page is built yet. The cassette's directory is, in
+> `sdk-py/halley_sdk/session/cassette.py`. The page says what will be built, in what order,
+> and what it will not do.
 
 ## Goal
 
@@ -29,8 +30,11 @@ of them, the root session:
 ```
 <root session id>/
   raw/<session id>/       kept: the harness's own files of each session, byte for byte
+    grows/<name>            a file that only grows: one copy, added to
+    rewritten/<name>/       a file the harness rewrites: each version, as <number>-<sha256>
   blobs/sha256/           kept: files read from disk, such as memory files, stored by content
   halley.jsonl            kept: Halley's own entries: file snapshots, savepoints and forks
+  .lock                   an empty file that a run locks while it adds to the cassette
   session.atif-e.jsonl    derived: ATIF v2.0 events, in order
   session.atif.jsonl      derived: a view of the events, steps with their tool actions
 ```
@@ -51,7 +55,9 @@ Four rules:
   again. `record` derives them each time it has added something.
 - **An event is named the same way every time.** An event that comes from a line of a log
   names that line, by file, line number and digest. One that comes from a file the harness
-  rewrites names the file and the digest of the version. An adapter makes the id of an
+  rewrites names the file and the version, by its number and its digest: a file changed back
+  to what it was has two versions of one digest, and a version's number does not change once
+  it is kept. An adapter makes the id of an
   event, and of a trajectory, from what the harness's files hold for it, such as the line's
   own id, and not from the order in which it was read. So an id is the same however much a
   log has grown since, in this version of the adapter and in later ones. An entry of
@@ -124,12 +130,24 @@ told to, by an option that says so.
 | `halley session fork` | Starts a new session from a savepoint or an event, with the conversation up to it and the memory the session held there, as far as the cassette has it. |
 
 Recording is meant to run from a harness hook at the end of each turn, so it does not depend on
-anyone remembering, and so every turn has a file snapshot from when it ended.
+anyone remembering, and so every turn has a file snapshot from when it ended. Two runs on one
+cassette do not overlap: the second waits for the first to finish.
 
 The files a harness keeps for a session are of two kinds, and the plugin says which is which.
 Some only grow, as a log does: `record` copies such a file and, run again, adds what it has
 gained. Others the harness rewrites, such as a file of settings: `record` copies such a file
-again whenever it has changed, each version under its digest. The adapter reads both kinds.
+again whenever it has changed, each version under its digest. The versions are numbered from
+1 in the order `record` saw them, and the number is in each version's name, so their order
+needs no index. A file changed back to what it was is a version of its own. Each file keeps
+the name it has in its session, under `grows/` or `rewritten/`. The adapter reads both kinds.
+
+A harness that writes a file in place can be part-way through when `record` reads it. So a
+rewritten file that has changed is read twice, with a short pause between, and kept only if
+the two readings are the same. If they keep differing, the file is left for a later run, and
+`record` says so. A file that never holds still for the length of the pause is never kept.
+This makes a part-written version unlikely and does not rule it out: a file left part-written
+for longer than the pause, such as one cut to nothing and not yet written, is kept as a
+version. The whole file follows as the next version when `record` runs again.
 If a file that only grows no longer begins with what `raw/` holds, because the harness cut or
 rewrote it, `record` leaves its copy as it is, adds nothing to it, and says so. It still
 takes its file snapshot.
@@ -225,7 +243,16 @@ A recording holds everything typed or read in the session, credentials included.
 
 - Cassettes are written under `~/.halley/sessions/`, or the directory named by
   `HALLEY_SESSIONS_DIR`. That directory can be inside a git work tree. `record` then refuses
-  to write, unless git ignores the path.
+  to write, unless git ignores the path. It checks each time it runs, and it checks the
+  default directory as it does any other, since a home directory can be a work tree. Where it
+  cannot ask git, it refuses a directory that has a `.git` above it.
+- The work tree is one that shows from the directory, by a `.git` in it or above it. When
+  `GIT_DIR` or `GIT_WORK_TREE` is set, it is also the tree git works on where `record` is
+  run, with those variables. A tree that only a repository somewhere else names, by its
+  `core.worktree` or a `--work-tree` option, shows in neither way and is not refused.
+  Someone who keeps a home directory in git that way has to have that repository ignore the
+  sessions directory.
+- `HALLEY_SESSIONS_DIR` has to hold an absolute path. A `~` in it is not expanded.
 - A cassette's directories are made with mode 700 and its files with 600, whatever the umask
   is, so only the user who recorded can read them.
 - Nothing is uploaded.
@@ -247,6 +274,10 @@ harness's plugin installed. The `halley` command runs it with the interpreter na
 `HALLEY_PYTHON`, or with `python3` from `PATH`. If that Python is too old, or lacks the extra
 or a plugin for the harness, the command stops and says which.
 
+Cassettes are kept on a file system that has hard links and tells case apart. Where names that
+differ only in case are one path, as on macOS by default, two sessions or two files of a
+session so named are taken for one, and nothing says so.
+
 Today's commands do not need the SDK installed. They put its source directory on `PYTHONPATH`,
 and the two that run Python themselves use `python3` from `PATH`. They stay as they are, and
 the record/replay shim keeps working on Python 3.10.
@@ -256,7 +287,8 @@ the record/replay shim keeps working on Python 3.10.
 One pull request each, stacked. The Kiro CLI plugin is built beside them, in its own package.
 
 1. This page.
-2. `record`: the cassette directory, blobs, the view, and how a plugin is found.
+2. `record`: the cassette directory, blobs, the view, and how a plugin is found. It is a stack
+   of pull requests of its own, and the cassette directory is the first.
 3. `play`.
 4. `savepoint`, and file snapshots at a savepoint and at each `record`.
 5. `fork`.
