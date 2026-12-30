@@ -2,6 +2,7 @@
 
 import json
 
+from halley_sdk import _run_files
 from halley_sdk.ci_runner import evaluate_fixture
 
 
@@ -9,9 +10,11 @@ def _evaluate(tmp_path, observations: list, served: list) -> dict[str, bool]:
     """Evaluate a fixture with no invariants; return each result's name and outcome."""
     fixture = tmp_path / "no-invariants.json"
     fixture.write_text(json.dumps({"observations": observations, "invariants": {}}))
-    served_path = tmp_path / "served.json"
-    served_path.write_text(json.dumps(served))
-    rows = evaluate_fixture(str(fixture), str(served_path))
+    served_path = str(tmp_path / "served.json")
+    _run_files.mark_active(served_path)
+    for entry in served:
+        _run_files.append_served(served_path, entry)
+    rows = evaluate_fixture(str(fixture), served_path)
     assert {row["fixture_slug"] for row in rows} == {"no-invariants"}
     return {row["invariant_name"]: row["passed"] for row in rows}
 

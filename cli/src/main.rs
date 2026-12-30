@@ -288,8 +288,15 @@ fn cmd_ci(
 
         eprintln!("\n[halley ci] ── fixture: {} ──", slug);
 
-        // Temp file for served entries.
-        let served_path = paths.site_dir.join(format!("served-{slug}.json"));
+        // The shim and the evaluator keep this run's files here: every Python process the
+        // agent starts writes its own under these two paths. Start from an empty directory,
+        // so nothing an earlier run left behind is read as part of this one.
+        let run_dir = paths.site_dir.join(format!("run-{slug}"));
+        if run_dir.exists() {
+            std::fs::remove_dir_all(&run_dir).context("clearing the run directory")?;
+        }
+        std::fs::create_dir_all(&run_dir).context("creating the run directory")?;
+        let served_path = run_dir.join("served.json");
 
         // Launch agent in replay mode.
         let mut cmd = std::process::Command::new(&cfg.agent.command[0]);
@@ -306,7 +313,7 @@ fn cmd_ci(
         );
 
         // Cost/summary JSON for hybrid mode.
-        let cost_path = paths.site_dir.join(format!("cost-{slug}.json"));
+        let cost_path = run_dir.join("cost.json");
         cmd.env("HALLEY_COST_JSON", cost_path.to_str().unwrap_or_default());
 
         // Mode env vars.
@@ -360,6 +367,21 @@ fn cmd_ci(
             continue;
         }
 
+        // Evaluate invariants via the Python CI runner. It reads the served entries of every
+        // process, reports a run in which no shim loaded, and writes the cost summary.
+        let eval_output = std::process::Command::new("python3")
+            .args([
+                "-m",
+                "halley_sdk.ci_runner",
+                fixture_path.to_str().unwrap_or_default(),
+                served_path.to_str().unwrap_or_default(),
+                cost_path.to_str().unwrap_or_default(),
+            ])
+            .env("PYTHONPATH", &paths.pypath)
+            .current_dir(&paths.agent_cwd)
+            .output()
+            .context("running invariant evaluator")?;
+
         // In hybrid mode, report live-call cost.
         if mode == "hybrid" && cost_path.exists() {
             if let Ok(cost_json) = std::fs::read_to_string(&cost_path) {
@@ -391,33 +413,6 @@ fn cmd_ci(
                 }
             }
         }
-
-        // Check if served.json was written.
-        if !served_path.exists() {
-            eprintln!(
-                "[halley ci] served.json not written for {} — shim may not have activated",
-                slug
-            );
-            any_failed = true;
-            all_results.push(format!(
-                r#"[{{"fixture_slug":"{}","invariant_name":"replay","passed":false,"message":"no served.json — shim did not activate","time_s":0}}]"#,
-                slug
-            ));
-            continue;
-        }
-
-        // Evaluate invariants via the Python CI runner.
-        let eval_output = std::process::Command::new("python3")
-            .args([
-                "-m",
-                "halley_sdk.ci_runner",
-                fixture_path.to_str().unwrap_or_default(),
-                served_path.to_str().unwrap_or_default(),
-            ])
-            .env("PYTHONPATH", &paths.pypath)
-            .current_dir(&paths.agent_cwd)
-            .output()
-            .context("running invariant evaluator")?;
 
         let eval_json = String::from_utf8_lossy(&eval_output.stdout);
         if !eval_output.status.success() {
