@@ -34,6 +34,7 @@ __pycache__/
 venv/
 *.egg-info/
 .pytest_cache/
+halley-results.xml
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*

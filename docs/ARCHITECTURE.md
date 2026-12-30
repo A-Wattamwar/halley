@@ -358,7 +358,7 @@ Each `<slug>.json` contains: run metadata, ordered list of observations with `bo
 
 ### 4.3 Postgres schema (sketch)
 
-Entities (full SQL in `infra/postgres/migrations/`):
+Entities (full SQL in `db/postgres/migrations/`):
 - `users` (id, email, password_hash, created_at)
 - `projects` (id, name, slug, owner_id)
 - `api_keys` (id, project_id, hash, last_used_at)
