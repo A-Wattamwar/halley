@@ -283,7 +283,8 @@ the record/replay shim keeps working on Python 3.10.
 One pull request each, stacked. The Kiro CLI plugin is built beside them, in its own package.
 
 1. This page.
-2. `record`: the cassette directory, blobs, the view, and how a plugin is found.
+2. `record`: the cassette directory, blobs, the view, and how a plugin is found. It is a stack
+   of pull requests of its own, and the cassette directory is the first.
 3. `play`.
 4. `savepoint`, and file snapshots at a savepoint and at each `record`.
 5. `fork`.
