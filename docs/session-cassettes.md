@@ -29,6 +29,8 @@ of them, the root session:
 ```
 <root session id>/
   raw/<session id>/       kept: the harness's own files of each session, byte for byte
+    grows/<name>            a file that only grows: one copy, added to
+    rewritten/<name>/       a file the harness rewrites: each version, as <number>-<sha256>
   blobs/sha256/           kept: files read from disk, such as memory files, stored by content
   halley.jsonl            kept: Halley's own entries: file snapshots, savepoints and forks
   session.atif-e.jsonl    derived: ATIF v2.0 events, in order
@@ -129,7 +131,10 @@ anyone remembering, and so every turn has a file snapshot from when it ended.
 The files a harness keeps for a session are of two kinds, and the plugin says which is which.
 Some only grow, as a log does: `record` copies such a file and, run again, adds what it has
 gained. Others the harness rewrites, such as a file of settings: `record` copies such a file
-again whenever it has changed, each version under its digest. The adapter reads both kinds.
+again whenever it has changed, each version under its digest. The versions are numbered from
+1 in the order `record` saw them, and the number is in each version's name, so their order
+needs no index. A file changed back to what it was is a version of its own. Each file keeps
+the name it has in its session, under `grows/` or `rewritten/`. The adapter reads both kinds.
 If a file that only grows no longer begins with what `raw/` holds, because the harness cut or
 rewrote it, `record` leaves its copy as it is, adds nothing to it, and says so. It still
 takes its file snapshot.
