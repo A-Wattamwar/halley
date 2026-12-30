@@ -27,7 +27,7 @@ of them, the root session:
 <root session id>/
   raw/<session id>/       kept: the harness's own log files of each session, byte for byte
   blobs/sha256/<digest>   kept: files read from disk, such as memory files, stored by content
-  halley.jsonl            kept: Halley's own entries: memory snapshots, savepoints and forks
+  halley.jsonl            kept: Halley's own entries: file snapshots, savepoints and forks
   session.atif-e.jsonl    derived: ATIF v2.0 events, in order
   session.atif.jsonl      derived: a view of the events, steps with their tool actions
 ```
@@ -73,36 +73,52 @@ These are git's techniques: content addressing, parent pointers and named refere
 
 ## Memory
 
-Memory is the set of files a harness loads into an agent at the start of a session:
-instructions, rules, notes the agent keeps between sessions.
+Memory is the text a harness loads into an agent from files: instructions, rules, notes the
+agent writes for later sessions.
 
-A **memory snapshot** is an extension record: the event it belongs to, and the name and digest
-of each file or text it holds. The bytes go to `blobs/`.
+A cassette records two things about it, and they are not the same.
 
-- **At the start of a session:** taken from the harness's log when the log holds the opening
-  context.
-- **At the end of every turn:** taken by reading the files at that moment, when recording runs
-  from the harness's hook. A file that has not changed adds no bytes: they are already in
-  `blobs/`.
-- **At a savepoint:** taken the same way, at the moment the savepoint is named.
+- **Held memory:** the memory as the harness loaded it into the agent. A harness may load its
+  files once and use that text for the whole session, read them again as the session goes on,
+  or do some of each. Halley does not assume which. Where the harness's log holds what was
+  loaded, the plugin's adapter reads it from the log. Held memory is then derived, as any
+  event is, and its bytes are in `raw/`.
+- **A file snapshot:** the name and digest of each memory file as it was on disk at a moment.
+  It is one of Halley's entries, and its bytes go to `blobs/`. It names the last event of the
+  session that `record` had brought in at that moment, and the time it was taken. `record`
+  takes one each time it runs; run from the harness's hook, that is the end of every turn.
+  `savepoint` takes one when a savepoint is named. A file can change without the session
+  doing it, so what was on disk cannot be worked out afterwards; it has to be read when it
+  is.
 
-A file can change between two events without the session doing it, so the memory at a point
-cannot be worked out afterwards; it has to be read when it is. A fork takes the last snapshot
-at or before the point it leaves from. With recording run from the hook, that is the memory as
-it was at the end of a turn or at a savepoint, and the nearest earlier snapshot for a point
-inside a turn.
+A fork gets the memory the session held at the point it leaves from, as far as the cassette
+has it. The plugin says what that was:
+
+- **Where the log holds what was loaded,** the fork gets that. For a harness that loads its
+  files once, it is the same memory at every point of the session, however the files have
+  changed since.
+- **Where the harness reads its files again and its log does not hold what it read,** the
+  cassette has only file snapshots. The fork gets the earliest one that names the point's
+  event or a later one: the first taken after the point. That is what was on disk then,
+  which is not always what the harness had last read. If there is none, `fork` stops.
+- **Where the plugin cannot say,** `fork` stops and says so. A harness that loads its files
+  once and logs nothing of them is such a case. For that harness a file snapshot is not what
+  the session held; for one that reads its files again it is the nearest thing there is.
+
+Starting a fork from the files as they are now is a different thing. `fork` does it only when
+told to, by an option that says so.
 
 ## Commands
 
 | Command | What it does |
 | :-- | :-- |
-| `halley session record` | Imports a session from a harness into a cassette, and snapshots the memory files as they are when it runs. Run again, it appends what is new. |
+| `halley session record` | Imports a session from a harness into a cassette, and takes a file snapshot. Run again, it adds what is new. |
 | `halley session play` | Prints a cassette in order: prompts, reasoning, tool calls and results, replies. Can stop at an event. |
-| `halley session savepoint` | Names an event, with a required note, and takes a memory snapshot. |
-| `halley session fork` | Starts a new session from a savepoint or an event, with the conversation up to it and the memory of the last snapshot at or before it. |
+| `halley session savepoint` | Names an event, with a required note, and takes a file snapshot. |
+| `halley session fork` | Starts a new session from a savepoint or an event, with the conversation up to it and the memory the session held there, as far as the cassette has it. |
 
 Recording is meant to run from a harness hook at the end of each turn, so it does not depend on
-anyone remembering, and so every turn has the memory it ended with.
+anyone remembering, and so every turn has a file snapshot from when it ended.
 
 ## Harness support
 
@@ -112,7 +128,8 @@ a separate Python package that Halley finds once it is installed. A plugin gives
 - **An adapter** that turns the harness's log into ATIF events. It is an adapter for the `atif`
   package, so it also works with that package on its own. The `atif` package ships adapters for
   other harnesses, among them Claude Code, Codex CLI and Cursor.
-- **The memory files** to snapshot: the files the harness loaded into the agent.
+- **The memory:** which files to snapshot, when the harness reads them, and what memory the
+  session held at an event.
 - **A launcher** that fixes the id of a new session and starts it from a fork point.
 
 The first plugin is for Kiro CLI. It is a separate, private package and is not in this
@@ -152,8 +169,8 @@ before a new events file is put in place covers a fork's parent too.
 Starting the forked session differs by harness, so it is the work of the plugin's launcher.
 The launcher fixes the new session's id before the session starts, and `fork` writes its entry
 with that id first. `record` then knows the session is a fork from its first turn. Halley gives
-the launcher the conversation up to the fork point and the memory files of the snapshot, and
-it starts the harness from them. If the launcher fails, the entry stays and names a session
+the launcher the conversation up to the fork point and the memory for that point, and it
+starts the harness from them. If the launcher fails, the entry stays and names a session
 with no events. A session started as a fork by any other means has no entry, and `record`
 gives it a cassette of its own. A launcher can break when its harness changes; the cassette
 does not depend on it.
@@ -164,6 +181,10 @@ does not depend on it.
 - **The model's raw requests and responses.**
 - **Who answered a permission prompt**, where the harness records only the answer.
 - **Changes made outside the session** to files the agent later reads.
+- **The memory a session held**, where the harness's log does not hold what was loaded. For a
+  harness that loads its files once, `fork` stops. For one that reads them again, a fork gets
+  a file snapshot, and a file that changed between the harness's last read and that snapshot
+  is wrong in it.
 
 ## Not designed yet
 
@@ -194,6 +215,6 @@ One pull request each, stacked. The Kiro CLI plugin is built beside them, in its
 1. This page.
 2. `record`: the cassette directory, blobs, the view, and how a plugin is found.
 3. `play`.
-4. `savepoint`, and memory snapshots at a savepoint and at each `record`.
+4. `savepoint`, and file snapshots at a savepoint and at each `record`.
 5. `fork`.
 6. The hook that records at the end of each turn.
