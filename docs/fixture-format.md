@@ -346,9 +346,52 @@ If this needs fixing in a future version, the solution is to normalize
 float exponent format in the Python canonicalizer to match Rust's output
 (strip the `+` sign and leading zeros from exponents).
 
+### Requests the shim does not see
+
+The Python shim replaces `send` on the sync and async clients of httpx and
+httpx2. A cassette holds JSON POSTs only.
+
+In pure mode nothing is sent to a provider host: `api.openai.com`, or a host
+under `openai.azure.com`.
+
+- A request through a patched client that the cassette cannot answer is a miss
+  and ends the run with exit 78. That includes a GET, such as a model listing,
+  and a multipart upload.
+- A request from another HTTP library fails at name resolution, which the shim
+  refuses for those hosts. The run is then judged on its invariants. A replay
+  that served no call at all fails as `replay.calls_served`.
+
+Pure mode does not stop:
+
+- a provider reached through any other host: a gateway, a local proxy, a custom
+  `OPENAI_BASE_URL`. There the shim recognises only JSON POSTs whose URL
+  contains "openai", and forwards the rest.
+- a request to a literal IP address, through a proxy, from a library that
+  brings its own resolver, or from code that kept its own reference to
+  `socket.getaddrinfo` before the shim loaded.
+
+In hybrid mode live calls are expected and no name lookup is refused. A
+provider request the shim cannot record (a GET, a multipart upload, a request
+from another library) goes out unrecorded and without the irreversible-tool
+guard.
+
+A streamed response is left to the caller. Record mode does not capture it, and
+a hybrid miss records it with an empty body.
+
+### Threads and child processes
+
+A miss raises `SystemExit` where the call was made. In a thread the agent
+started itself that ends the thread, not the run, and the run exits 0. Under
+`asyncio`, or when the caller collects the result of a `ThreadPoolExecutor`
+future, the exit reaches the main thread and the run exits 78.
+
+Every Python process the agent starts loads the shim and writes the
+served-entries file when it exits. A child that outlives the agent overwrites
+the agent's entries with its own, which are usually none.
+
 ### Tool-effect-safe replay: in-process tool limitation
 
-The Python shim intercepts HTTP calls at the `httpx.Client.send` level. This
+The Python shim intercepts HTTP calls at the `Client.send` level. This
 means:
 
 - **HTTP-visible tools**: Tools whose invocation goes through an HTTP call
