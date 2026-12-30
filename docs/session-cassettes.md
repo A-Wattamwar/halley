@@ -53,7 +53,9 @@ Four rules:
   plugin's adapter, with Halley's entries placed in it: as extension records, and for a fork
   as a trajectory event that names its parent. The view is made from the events. Neither
   holds anything that is not in what is kept, so when the mapping improves, both are made
-  again. `record` derives them each time it has added something.
+  again. `record` derives them each time it has added something. The events file holds
+  the root session's events first, then each other session's, in the order of the
+  session ids.
 - **An event is named the same way every time.** An event that comes from a line of a log
   names that line, by file, line number and digest. One that comes from a file the harness
   rewrites names the file and the version, by its number and its digest: a file changed back
