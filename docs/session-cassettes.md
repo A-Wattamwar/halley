@@ -245,6 +245,12 @@ A recording holds everything typed or read in the session, credentials included.
   to write, unless git ignores the path. It checks each time it runs, and it checks the
   default directory as it does any other, since a home directory can be a work tree. Where it
   cannot ask git, it refuses a directory that has a `.git` above it.
+- The work tree is one that shows from the directory, by a `.git` in it or above it. When
+  `GIT_DIR` or `GIT_WORK_TREE` is set, it is also the tree git works on where `record` is
+  run, with those variables. A tree that only a repository somewhere else names, by its
+  `core.worktree` or a `--work-tree` option, shows in neither way and is not refused.
+  Someone who keeps a home directory in git that way has to have that repository ignore the
+  sessions directory.
 - A cassette's directories are made with mode 700 and its files with 600, whatever the umask
   is, so only the user who recorded can read them.
 - Nothing is uploaded.
