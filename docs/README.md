@@ -13,6 +13,7 @@ The front door for Halley's documentation. Start with the project [`README`](../
 
 - [Scenario](SCENARIO.md) — a concrete real-world story (a prompt change silently breaks production) showing what Halley does and why it matters. Read this first if the architecture feels abstract.
 - [Architecture](ARCHITECTURE.md) — the full system design: components, data flow, storage model, and the rationale behind each technical choice.
+- [Session cassettes](session-cassettes.md) — a design, not yet built: record a whole coding-agent session, play it back, and continue from any point in it.
 
 ## Reference
 
