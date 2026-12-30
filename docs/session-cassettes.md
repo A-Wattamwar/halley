@@ -29,7 +29,7 @@ of them, the root session:
 ```
 <root session id>/
   raw/<session id>/       kept: the harness's own files of each session, byte for byte
-  blobs/sha256/<digest>   kept: files read from disk, such as memory files, stored by content
+  blobs/sha256/           kept: files read from disk, such as memory files, stored by content
   halley.jsonl            kept: Halley's own entries: file snapshots, savepoints and forks
   session.atif-e.jsonl    derived: ATIF v2.0 events, in order
   session.atif.jsonl      derived: a view of the events, steps with their tool actions
@@ -56,8 +56,10 @@ Four rules:
   own id, and not from the order in which it was read. So an id is the same however much a
   log has grown since, in this version of the adapter and in later ones. An entry of
   Halley's names its event by trajectory id and event id.
-- **Files read from disk are stored once**, under the SHA-256 of their content. What came
-  from the harness's own files stays in `raw/` and is not copied to `blobs/`.
+- **Files read from disk are stored once**, under the SHA-256 of their content, at
+  `blobs/sha256/<first two hex digits>/<64 hex digits>`. That is where ATIF's archive layout
+  puts a blob, so a blob reference resolves from the cassette's directory, where the view
+  is. What came from the harness's own files stays in `raw/` and is not copied to `blobs/`.
 
 Deriving is checked before it replaces anything. If an entry of Halley's would name an event
 that is no longer there, the new events file is not put in place, the last one stays, and the
