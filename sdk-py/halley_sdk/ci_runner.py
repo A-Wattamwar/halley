@@ -47,7 +47,7 @@ def evaluate_fixture(
         cassette_observations=observations,
     )
 
-    return [
+    rows = [
         {
             "fixture_slug": slug,
             "invariant_name": r.name,
@@ -57,6 +57,20 @@ def evaluate_fixture(
         }
         for r in results
     ]
+    if observations and not served:
+        # A fixture with no invariants would otherwise pass having replayed nothing.
+        rows.insert(0, {
+            "fixture_slug": slug,
+            "invariant_name": "replay.calls_served",
+            "passed": False,
+            "message": (
+                f"the cassette has {len(observations)} observation(s) and the replay served "
+                f"none: the agent made no provider call, or sent it through an HTTP client "
+                f"the shim does not patch"
+            ),
+            "time_s": 0.0,
+        })
+    return rows
 
 
 if __name__ == "__main__":

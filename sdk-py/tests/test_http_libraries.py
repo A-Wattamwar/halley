@@ -400,6 +400,14 @@ def test_a_library_the_shim_does_not_patch_is_stopped_in_pure_mode(tmp_path):
     assert "refused 1 name lookup(s) for api.openai.com" in done.stdout
 
 
+def test_a_process_that_makes_no_call_exits_normally(tmp_path):
+    """Every Python child of the agent inherits the shim; one that calls no provider is not a failure."""
+    done = _run("import halley_sdk.auto; print('child ran')", HALLEY_REPLAY=_fixture(tmp_path))
+
+    assert done.returncode == 0
+    assert "child ran" in done.stdout
+
+
 def test_a_pure_miss_exits_78_in_a_real_process(tmp_path):
     done = _run(
         "import halley_sdk.auto, httpx\n"
