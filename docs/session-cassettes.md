@@ -1,8 +1,9 @@
 # Session cassettes
 
-> **Design.** No command on this page is built yet. The cassette's directory is, in
-> `sdk-py/halley_sdk/session/cassette.py`. The page says what will be built, in what order,
-> and what it will not do.
+> **Design.** No command on this page is built yet. Two pieces of `record` are, in
+> `sdk-py/halley_sdk/session/`: the cassette's directory (`cassette.py`), and deriving the
+> events file and the view from it (`stage.py`, `derive.py`). The page says what will be
+> built, in what order, and what it will not do.
 
 ## Goal
 
@@ -288,7 +289,8 @@ One pull request each, stacked. The Kiro CLI plugin is built beside them, in its
 
 1. This page.
 2. `record`: the cassette directory, blobs, the view, and how a plugin is found. It is a stack
-   of pull requests of its own, and the cassette directory is the first.
+   of pull requests of its own. The cassette directory is the first, and deriving the events
+   file and the view is the second.
 3. `play`.
 4. `savepoint`, and file snapshots at a savepoint and at each `record`.
 5. `fork`.
