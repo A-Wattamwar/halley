@@ -90,9 +90,9 @@ A cassette records two things about it, and they are not the same.
   It is one of Halley's entries, and its bytes go to `blobs/`. It names the last event of the
   session that `record` had brought in at that moment, and the time it was taken. `record`
   takes one each time it runs; run from the harness's hook, that is the end of every turn.
-  `savepoint` takes one when a savepoint is named. A file can change without the session
-  doing it, so what was on disk cannot be worked out afterwards; it has to be read when it
-  is.
+  `savepoint` takes one when it names the last event of its session. A file can change
+  without the session doing it, so what was on disk cannot be worked out afterwards; it has
+  to be read when it is.
 
 A fork gets the memory the session held at the point it leaves from, as far as the cassette
 has it. The plugin says what that was:
@@ -117,7 +117,7 @@ told to, by an option that says so.
 | :-- | :-- |
 | `halley session record` | Imports a session from a harness into a cassette, and takes a file snapshot. Run again, it adds what is new. |
 | `halley session play` | Prints a cassette in order: prompts, reasoning, tool calls and results, replies. Can stop at an event. |
-| `halley session savepoint` | Names an event, with a required note, and takes a file snapshot. |
+| `halley session savepoint` | Names an event, with a required note. On the last event of its session it also takes a file snapshot. |
 | `halley session fork` | Starts a new session from a savepoint or an event, with the conversation up to it and the memory the session held there, as far as the cassette has it. |
 
 Recording is meant to run from a harness hook at the end of each turn, so it does not depend on
@@ -188,6 +188,8 @@ does not depend on it.
   harness that loads its files once, `fork` stops. For one that reads them again, a fork gets
   a file snapshot, and a file that changed between the harness's last read and that snapshot
   is wrong in it.
+- **The files as they were at an event.** A file snapshot is the disk when `record` or
+  `savepoint` ran, which is after the event it names. The time it was taken is in it.
 
 ## Not designed yet
 
