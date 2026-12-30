@@ -7,7 +7,8 @@ A cassette is a directory named by the id of its root session, in the sessions d
       blobs/sha256/     files read from disk, stored by content
 
 A recording holds everything typed or read in the session, so only the user who recorded may
-read it: every directory made here has mode 700, whatever the umask is.
+read it: every directory made here has mode 700, whatever the umask is. And a cassette inside a
+git work tree is refused unless git ignores it; `refuse_work_tree` says which trees it sees.
 
 No harness is known here. Stdlib only, POSIX only.
 """
@@ -15,8 +16,9 @@ No harness is known here. Stdlib only, POSIX only.
 import contextlib
 import os
 import re
+import subprocess
 from pathlib import Path
-from typing import Iterator
+from typing import Iterator, Optional
 
 # One path component that is not hidden and cannot be taken for an option.
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -24,6 +26,10 @@ _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 class CassetteError(Exception):
     """A cassette cannot be made or added to."""
+
+
+class InsideWorkTree(CassetteError):
+    """The cassette would be inside a git work tree that does not ignore it."""
 
 
 def sessions_dir() -> Path:
@@ -71,6 +77,76 @@ def _make_dir(directory: Path) -> None:
         os.chmod(path, 0o700)
 
 
+def _git(*arguments: str, directory: Optional[Path] = None) -> Optional["subprocess.CompletedProcess[str]"]:
+    """Run git, and give None when it cannot be run.
+
+    With a `directory`, git runs there and without the variables that begin with `GIT_`: one
+    such as `GIT_DIR` makes git answer for another repository than the one the directory is
+    in. With none, git runs where the process stands, with the environment as it is.
+    """
+    if directory is None:
+        command, environment = ["git", *arguments], None
+    else:
+        command = ["git", "-C", str(directory), *arguments]
+        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    try:
+        return subprocess.run(command, env=environment, capture_output=True, text=True, check=False)
+    except OSError:
+        return None
+
+
+def refuse_work_tree(directory: Path) -> None:
+    """Raise `InsideWorkTree` if `directory` is, or would be, in a git work tree that does not ignore it.
+
+    Two work trees are looked for.
+
+    One is the tree the directory itself is in: the directory, or one above it, holds a `.git`.
+    Git is asked about it in the directory, and without the `GIT_*` variables of the
+    environment, which could name another repository.
+
+    The other is looked for when `GIT_DIR` or `GIT_WORK_TREE` is set. It is the tree git works
+    on where the process stands, with the environment as it is: the tree that `git add` would
+    add to if it were run there.
+
+    In either tree the directory is allowed only if git says it ignores it. Where git cannot be
+    run, or cannot answer, a directory under a `.git` is refused. So `GIT_DIR` and
+    `GIT_WORK_TREE` can add a refusal and cannot take one away.
+
+    A work tree that only a repository somewhere else names, by its `core.worktree` or by a
+    `--work-tree` option, shows in neither way and is not refused.
+    """
+    directory = Path(directory).resolve()
+    existing = next(path for path in (directory, *directory.parents) if path.is_dir())
+    if any((path / ".git").exists() for path in (existing, *existing.parents)):
+        _refuse_unless_ignored(directory, asked_in=existing)
+    if "GIT_DIR" in os.environ or "GIT_WORK_TREE" in os.environ:
+        top = _git("rev-parse", "--show-toplevel")
+        if top is not None and top.returncode == 0:
+            tree = Path(top.stdout.rstrip("\n")).resolve()
+            if tree == directory or tree in directory.parents:
+                _refuse_unless_ignored(directory, asked_in=None)
+
+
+def _refuse_unless_ignored(directory: Path, asked_in: Optional[Path]) -> None:
+    """Raise `InsideWorkTree` unless git says it ignores `directory`. `asked_in` is `_git`'s directory."""
+    # The trailing slash tells git the path is a directory. Git cannot see that for itself
+    # while the directory does not exist, and a pattern such as `sessions/` matches only one.
+    ignored = _git("check-ignore", "--quiet", "--", f"{directory}/", directory=asked_in)
+    if ignored is not None and ignored.returncode == 0:
+        return
+    if ignored is None:
+        why = "git cannot be run to say whether it is ignored"
+    elif ignored.returncode == 1:
+        why = "git does not ignore it"
+    else:
+        why = f"git could not say whether it is ignored ({ignored.stderr.strip() or f'exit {ignored.returncode}'})"
+    raise InsideWorkTree(
+        f"{directory} is inside a git work tree, and {why}. A recording holds everything typed or "
+        "read in the session. Name a directory outside the work tree with HALLEY_SESSIONS_DIR, or "
+        "have git ignore this one."
+    )
+
+
 class Cassette:
     """The cassette of one root session, which may not exist yet. Making one touches nothing."""
 
@@ -79,7 +155,11 @@ class Cassette:
 
     @contextlib.contextmanager
     def writing(self) -> Iterator["Writer"]:
-        """Make the cassette's directories if they are missing, and give the means to add to it."""
+        """Make the cassette's directories if they are missing, and give the means to add to it.
+
+        Raises `InsideWorkTree`, before it makes anything, if `refuse_work_tree` refuses the cassette.
+        """
+        refuse_work_tree(self.directory)
         _make_dir(self.directory / "raw")
         _make_dir(self.directory / "blobs" / "sha256")
         yield Writer(self)

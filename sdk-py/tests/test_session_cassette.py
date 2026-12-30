@@ -5,11 +5,12 @@ Every file a test adds is written by the test. No recorded session is read.
 
 import os
 import stat
+import subprocess
 
 import pytest
 
 from halley_sdk.session import cassette
-from halley_sdk.session.cassette import Cassette, CassetteError
+from halley_sdk.session.cassette import Cassette, CassetteError, InsideWorkTree
 
 ROOT = "0b7f6a52-1c3e-4d8a-9f60-2e5d7c8b9a10"
 
@@ -20,12 +21,21 @@ def _mode(path) -> int:
 
 @pytest.fixture(autouse=True)
 def home(tmp_path, monkeypatch):
-    """A home of the test's own, so nothing is read from or written to the real one."""
+    """A home of the test's own, and an environment that names no directory and no repository.
+
+    Nothing is read from or written to the real home, and git is not steered by the variables
+    it has when the tests run from a git hook.
+    """
+    assert not any((path / ".git").exists() for path in (tmp_path, *tmp_path.parents)), (
+        f"these tests need a temporary directory outside any git work tree, and {tmp_path} is in one"
+    )
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.delenv("HALLEY_SESSIONS_DIR", raising=False)
+    for name in [name for name in os.environ if name.startswith("GIT_")]:
+        monkeypatch.delenv(name)
     return home
 
 
@@ -132,3 +142,219 @@ def test_a_file_where_the_cassette_would_go_is_an_error(tmp_path):
     with pytest.raises(OSError):
         with Cassette(tmp_path, ROOT).writing():
             pass
+
+
+# ── Not where git could commit it ─────────────────────────────────────────
+
+def _repository(path):
+    path.mkdir(parents=True)
+    subprocess.run(["git", "init", "--quiet", str(path)], check=True)
+    return path
+
+
+def _make(sessions) -> None:
+    with Cassette(sessions, ROOT).writing():
+        pass
+
+
+def test_a_cassette_inside_a_work_tree_is_refused_and_nothing_is_made(tmp_path):
+    repo = _repository(tmp_path / "repo")
+    with pytest.raises(InsideWorkTree, match="git does not ignore it"):
+        _make(repo / "sessions")
+    assert not (repo / "sessions").exists()
+
+
+def test_a_cassette_that_git_ignores_is_made(tmp_path):
+    repo = _repository(tmp_path / "repo")
+    (repo / ".gitignore").write_text("sessions/\n")
+    _make(repo / "sessions")
+    assert (repo / "sessions" / ROOT / "raw").is_dir()
+
+
+def test_a_cassette_that_comes_to_be_inside_a_work_tree_is_refused_from_then_on(tmp_path):
+    _make(tmp_path / "project" / "sessions")
+    subprocess.run(["git", "init", "--quiet", str(tmp_path / "project")], check=True)
+    with pytest.raises(InsideWorkTree):
+        _make(tmp_path / "project" / "sessions")
+
+
+def test_a_cassette_that_only_a_rule_for_directories_ignores_is_made(tmp_path):
+    # The cassette's directory does not exist yet, so git has to be told it is one.
+    repo = _repository(tmp_path / "repo")
+    (repo / ".gitignore").write_text("sessions/*/\n")
+    _make(repo / "sessions")
+    assert (repo / "sessions" / ROOT / "raw").is_dir()
+
+
+def test_an_ignored_cassette_that_holds_a_tracked_file_is_refused(tmp_path):
+    repo = _repository(tmp_path / "repo")
+    (repo / ".gitignore").write_text("sessions/\n")
+    _make(repo / "sessions")
+    tracked = repo / "sessions" / ROOT / "raw" / "tracked"
+    tracked.write_text("in the index")
+    subprocess.run(["git", "-C", str(repo), "add", "--force", str(tracked)], check=True)
+    with pytest.raises(InsideWorkTree):
+        _make(repo / "sessions")
+
+
+def test_a_work_tree_reached_through_a_link_is_refused(tmp_path):
+    repo = _repository(tmp_path / "repo")
+    (repo / "data").mkdir()
+    (tmp_path / "sessions").symlink_to(repo / "data")
+    with pytest.raises(InsideWorkTree):
+        _make(tmp_path / "sessions")
+    assert list((repo / "data").iterdir()) == []
+
+
+def test_without_git_a_work_tree_reached_through_a_link_is_refused(tmp_path, monkeypatch):
+    # The `.git` is above the directory the link leads to, not above the link.
+    repo = _repository(tmp_path / "repo")
+    (repo / "data").mkdir()
+    (tmp_path / "sessions").symlink_to(repo / "data")
+    monkeypatch.setattr(cassette, "_git", lambda *arguments, **options: None)
+    with pytest.raises(InsideWorkTree):
+        _make(tmp_path / "sessions")
+    assert list((repo / "data").iterdir()) == []
+
+
+def test_a_cassette_that_git_ignores_is_made_through_a_link_too(tmp_path):
+    repo = _repository(tmp_path / "repo")
+    (repo / ".gitignore").write_text("data/\n")
+    (repo / "data").mkdir()
+    (tmp_path / "sessions").symlink_to(repo / "data")
+    _make(tmp_path / "sessions")
+    assert (repo / "data" / ROOT).is_dir()
+
+
+def test_git_is_asked_about_the_cassette_and_not_the_repository_the_environment_names(tmp_path, monkeypatch):
+    # The environment names a repository that ignores everything, with `repo` as its work tree.
+    repo = _repository(tmp_path / "repo")
+    other = _repository(tmp_path / "other")
+    (other / ".git" / "info").mkdir(exist_ok=True)
+    (other / ".git" / "info" / "exclude").write_text("*\n")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(repo))
+    with pytest.raises(InsideWorkTree):
+        _make(repo / "sessions")
+
+
+def test_a_configuration_the_environment_names_cannot_make_git_ignore_a_cassette(tmp_path, monkeypatch):
+    repo = _repository(tmp_path / "repo")
+    (tmp_path / "ignore-all").write_text("*\n")
+    (tmp_path / "gitconfig").write_text(f"[core]\n\texcludesFile = {tmp_path / 'ignore-all'}\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    with pytest.raises(InsideWorkTree):
+        _make(repo / "sessions")
+
+
+def _stand_in(monkeypatch, directory, **variables) -> None:
+    """Run the rest of the test from `directory`, with these variables in the environment."""
+    directory.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(directory)
+    for name, value in variables.items():
+        monkeypatch.setenv(name, str(value))
+
+
+# The work tree that the environment names. No `.git` is in it or above it.
+
+def test_a_cassette_inside_the_work_tree_the_environment_names_is_refused(tmp_path, monkeypatch):
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    tree.mkdir()
+    _stand_in(monkeypatch, tmp_path / "elsewhere", GIT_DIR=other / ".git", GIT_WORK_TREE=tree)
+    with pytest.raises(InsideWorkTree, match="git does not ignore it"):
+        _make(tree / "sessions")
+    assert list(tree.iterdir()) == []
+
+
+def test_a_cassette_that_the_repository_the_environment_names_ignores_is_made(tmp_path, monkeypatch):
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    (other / ".git" / "info").mkdir(exist_ok=True)
+    (other / ".git" / "info" / "exclude").write_text("sessions/\n")
+    tree.mkdir()
+    _stand_in(monkeypatch, tmp_path / "elsewhere", GIT_DIR=other / ".git", GIT_WORK_TREE=tree)
+    _make(tree / "sessions")
+    _make(tree / "sessions")
+    assert (tree / "sessions" / ROOT).is_dir()
+
+
+def test_a_cassette_outside_the_work_tree_the_environment_names_is_made(tmp_path, monkeypatch):
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    _stand_in(monkeypatch, tree, GIT_DIR=other / ".git", GIT_WORK_TREE=tree)
+    _make(tmp_path / "plain" / "sessions")
+    assert (tmp_path / "plain" / "sessions" / ROOT).is_dir()
+
+
+def test_with_a_repository_named_alone_the_work_tree_is_where_the_process_stands(tmp_path, monkeypatch):
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    _stand_in(monkeypatch, tree, GIT_DIR=other / ".git")
+    with pytest.raises(InsideWorkTree):
+        _make(tree / "sessions")
+    _make(tmp_path / "plain" / "sessions")
+
+
+def test_with_a_work_tree_named_alone_the_repository_is_the_one_the_process_stands_in(tmp_path, monkeypatch):
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    tree.mkdir()
+    _stand_in(monkeypatch, other, GIT_WORK_TREE=tree)
+    with pytest.raises(InsideWorkTree):
+        _make(tree / "sessions")
+    assert list(tree.iterdir()) == []
+
+
+def test_names_the_environment_gives_are_read_from_where_the_process_stands(tmp_path, monkeypatch):
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    tree.mkdir()
+    _stand_in(monkeypatch, other, GIT_DIR=".git", GIT_WORK_TREE="../tree")
+    with pytest.raises(InsideWorkTree):
+        _make(tree / "sessions")
+    assert list(tree.iterdir()) == []
+
+
+def test_in_the_environment_git_gives_a_hook_a_cassette_outside_the_work_tree_is_made(tmp_path, monkeypatch):
+    # Git gives a hook the work tree as `.` and runs it there.
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    (other / ".git" / "info").mkdir(exist_ok=True)
+    (other / ".git" / "info" / "exclude").write_text("sessions/\n")
+    _stand_in(monkeypatch, tree, GIT_DIR=other / ".git", GIT_WORK_TREE=".")
+    for sessions in (tmp_path / "far" / "sessions", tree / "sessions"):
+        _make(sessions)
+        _make(sessions)
+        assert (sessions / ROOT).is_dir()
+    with pytest.raises(InsideWorkTree):
+        _make(tree / "not-ignored")
+
+
+def test_a_repository_with_no_work_tree_refuses_nothing(tmp_path, monkeypatch):
+    subprocess.run(["git", "init", "--quiet", "--bare", str(tmp_path / "bare.git")], check=True)
+    _stand_in(monkeypatch, tmp_path / "tree", GIT_DIR=tmp_path / "bare.git")
+    _make(tmp_path / "tree" / "sessions")
+    assert (tmp_path / "tree" / "sessions" / ROOT).is_dir()
+
+
+def test_git_is_reported_missing_and_not_raised(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    assert cassette._git("version", directory=tmp_path) is None
+    assert cassette._git("version") is None
+
+
+def test_without_git_a_cassette_under_a_dot_git_is_refused_even_if_ignored(tmp_path, monkeypatch):
+    repo = _repository(tmp_path / "repo")
+    (repo / ".gitignore").write_text("sessions/\n")
+    monkeypatch.setattr(cassette, "_git", lambda *arguments, **options: None)
+    with pytest.raises(InsideWorkTree, match="git cannot be run"):
+        _make(repo / "sessions")
+    assert not (repo / "sessions").exists()
+
+
+def test_without_git_a_cassette_under_no_dot_git_is_made(tmp_path, monkeypatch):
+    monkeypatch.setattr(cassette, "_git", lambda *arguments, **options: None)
+    _make(tmp_path / "sessions")
+    assert (tmp_path / "sessions" / ROOT).is_dir()
+
+
+def test_a_cassette_is_refused_when_git_cannot_answer(tmp_path):
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / ".git").write_text("gitdir: /nowhere/at/all\n")
+    with pytest.raises(InsideWorkTree, match="could not say"):
+        _make(broken / "sessions")
