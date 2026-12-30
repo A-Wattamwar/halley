@@ -13,7 +13,8 @@ in the session. The caller says which files there are. A file that only grows is
 and then added to: each time, the copy gains what the file has gained. If the file no longer
 begins with what the copy holds, the copy is left as it is. A file the harness rewrites is
 kept whole each time it is found changed: the versions are numbered from 1 in the order they
-were seen, and each is named by its number and the SHA-256 of its content.
+were seen, and each is named by its number and the SHA-256 of its content. A file that has
+changed is read twice before it is kept, and is not kept if the two readings differ.
 
 A file read from disk is stored once, under the SHA-256 of its content, at
 `blobs/sha256/<first two hex digits>/<64 hex digits>`. That is where ATIF's archive layout
@@ -39,6 +40,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from time import sleep
 from typing import BinaryIO, Iterator, List, Optional, Tuple
 
 # One path component that is not hidden and cannot be taken for an option.
@@ -53,6 +55,12 @@ GREW = "grew"  # the copy gained what the file had gained
 NEW_VERSION = "new version"  # the file had changed, and is kept as its newest version
 UNCHANGED = "unchanged"  # the cassette holds the file as it is
 DIVERGED = "diverged"  # the file no longer begins with the copy, which is left as it was
+UNSETTLED = "unsettled"  # the file was not the same at two readings, try after try; nothing was kept
+
+# A file the harness rewrites is read twice before it is kept as a version, with a pause
+# between the readings: how many times that is tried, and the pause in seconds.
+_TRIES = 3
+_PAUSE = 0.05
 
 
 @dataclass(frozen=True)
@@ -162,6 +170,20 @@ def _private_copy(source: BinaryIO, directory: Path) -> Tuple[Path, str, int]:
         os.unlink(name)
         raise
     return Path(name), digest.hexdigest(), size
+
+
+def _sha256_of(file: Path) -> str:
+    """The SHA-256 of what `file` holds now."""
+    digest = hashlib.sha256()
+    with open(file, "rb") as source:
+        for chunk in iter(lambda: source.read(_CHUNK), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _pause() -> None:
+    """Wait between two readings of a file, for a harness that is writing it to get on."""
+    sleep(_PAUSE)
 
 
 def _git(*arguments: str, directory: Optional[Path] = None) -> Optional["subprocess.CompletedProcess[str]"]:
@@ -361,15 +383,37 @@ class Writer:
 
         A file that is as its newest version has it adds nothing. Otherwise the file is kept
         whole as the next version, and the versions before it stay.
+
+        A harness that writes a file in place can be part-way through, and what is read then
+        is no version the harness wrote. So a file that has changed is read a second time,
+        after a pause, and kept only if the two readings are the same. If they are not, that
+        is tried again, `_TRIES` times in all. If no try gives two readings that are the same,
+        nothing is kept and the outcome is `UNSETTLED`. A later run finds the file, once it
+        holds still for the length of the pause.
+
+        This makes it unlikely that a part-written file is kept. It does not rule it out. A
+        file that stays part-written for longer than the pause, such as one cut to nothing and
+        not yet written, is the same at both readings and is kept.
         """
         directory = self.cassette.rewritten(session_id, name)
         versions = self.cassette.versions(session_id, name)
         name = str(_file_name(name))
-        with open(source, "rb") as theirs:
-            held, sha256, size = _private_copy(theirs, self.cassette.directory)
-        if versions and versions[-1].name.endswith(f"-{sha256}"):
-            os.unlink(held)
-            return Added(name, UNCHANGED, 0)
+        for _ in range(_TRIES):
+            with open(source, "rb") as theirs:
+                held, sha256, size = _private_copy(theirs, self.cassette.directory)
+            same = False
+            try:
+                if versions and versions[-1].name.endswith(f"-{sha256}"):
+                    return Added(name, UNCHANGED, 0)
+                _pause()
+                same = _sha256_of(source) == sha256
+            finally:
+                if not same:
+                    os.unlink(held)
+            if same:
+                break
+        else:
+            return Added(name, UNSETTLED, 0)
         number = int(versions[-1].name.split("-")[0]) + 1 if versions else 1
         self._keep(held, directory / f"{number:06d}-{sha256}")
         return Added(name, NEW_VERSION if versions else COPIED, size)

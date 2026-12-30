@@ -812,3 +812,84 @@ def test_a_rewritten_file_that_is_not_there_adds_nothing(tmp_path, settings):
     with pytest.raises(FileNotFoundError):
         _keep(tmp_path, settings.with_name("missing.json"))
     assert _entries(tmp_path / "sessions" / ROOT / "raw") == []
+
+
+# ── A file caught while the harness writes it ─────────────────────────────
+
+# The pause as the module has it, before `no_wait` takes it away.
+PAUSE = cassette._PAUSE
+
+
+@pytest.fixture(autouse=True)
+def no_wait(monkeypatch):
+    """The pause between two readings of a file takes no time in these tests."""
+    monkeypatch.setattr(cassette, "_PAUSE", 0)
+
+
+@pytest.fixture
+def during_the_pause(monkeypatch):
+    """Have something happen during the pause between two readings: each time, the next of `events`."""
+
+    def arrange(*events) -> None:
+        left = list(events)
+        monkeypatch.setattr(cassette, "_pause", lambda: left.pop(0)() if left else None)
+
+    return arrange
+
+
+def _write(path, content):
+    """The harness writing `path` anew, in place."""
+    return lambda: path.write_bytes(content)
+
+
+def test_a_file_written_between_two_readings_is_read_again_and_kept_whole(tmp_path, settings, during_the_pause):
+    during_the_pause(_write(settings, b"first\n"), _write(settings, b"second\n"))
+    assert _keep(tmp_path, settings) == Added("settings.json", cassette.COPIED, len(b"second\n"))
+    assert _versions(tmp_path) == [f"000001-{hashlib.sha256(b'second' + bytes([10])).hexdigest()}"]
+    assert _entries(tmp_path / "sessions" / ROOT) == [".lock", "blobs", "raw"]
+
+
+def test_a_file_written_between_the_readings_of_every_try_is_not_kept(tmp_path, settings, during_the_pause):
+    _keep(tmp_path, settings)
+    settings.write_bytes(SETTINGS_2)
+    during_the_pause(_write(settings, b"first\n"), _write(settings, b"second\n"), _write(settings, b"third\n"))
+    assert _keep(tmp_path, settings) == Added("settings.json", cassette.UNSETTLED, 0)
+    assert _versions(tmp_path) == [f"000001-{SHA_1}"]
+    assert _entries(tmp_path / "sessions" / ROOT) == [".lock", "blobs", "raw"]
+
+
+def test_a_file_left_alone_after_that_is_kept_by_the_next_run(tmp_path, settings, during_the_pause):
+    during_the_pause(_write(settings, b"first\n"), _write(settings, b"second\n"), _write(settings, b"third\n"))
+    assert _keep(tmp_path, settings).outcome == cassette.UNSETTLED
+    assert _keep(tmp_path, settings) == Added("settings.json", cassette.COPIED, len(b"third\n"))
+    assert [path.read_bytes() for path in Cassette(tmp_path / "sessions", ROOT).versions(ROOT, "settings.json")] == [b"third\n"]
+
+
+def test_a_file_that_is_as_its_newest_version_has_it_is_not_read_a_second_time(tmp_path, settings, during_the_pause):
+    _keep(tmp_path, settings)
+
+    def paused():
+        raise AssertionError("the file was read a second time")
+
+    during_the_pause(paused)
+    assert _keep(tmp_path, settings) == Added("settings.json", cassette.UNCHANGED, 0)
+
+
+def test_a_file_gone_before_the_second_reading_leaves_nothing(tmp_path, settings, during_the_pause):
+    during_the_pause(settings.unlink)
+    with pytest.raises(FileNotFoundError):
+        _keep(tmp_path, settings)
+    assert _entries(tmp_path / "sessions" / ROOT) == [".lock", "blobs", "raw"]
+    assert _versions(tmp_path) == []
+
+
+def test_two_readings_are_a_twentieth_of_a_second_apart_or_more():
+    assert PAUSE >= 0.05
+
+
+def test_the_pause_is_a_wait(monkeypatch):
+    waits = []
+    monkeypatch.setattr(cassette, "_PAUSE", 0.25)
+    monkeypatch.setattr(cassette, "sleep", waits.append)
+    cassette._pause()
+    assert waits == [0.25]
