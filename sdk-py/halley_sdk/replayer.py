@@ -8,6 +8,8 @@ Pure mode (default):
   On each intercepted call, computes D22 match_key, looks up the cassette
   via ordinal per-key cursor. HIT → synthetic response, no network call.
   MISS → sys.exit(78) with a clear error. $0 cost guaranteed.
+  Any other request to a provider host through a patched client is a MISS
+  too.
 
 Hybrid mode (HALLEY_HYBRID=1 or HALLEY_MODE=hybrid):
   HIT → served from cassette ($0).
@@ -132,6 +134,29 @@ def _parse_request_body(request: Any) -> dict | None:
     return _http.read_json(request, "content")
 
 
+def _is_provider_host(host: Any) -> bool:
+    """True for the hosts that serve the provider's API.
+
+    Narrower than `_is_openai_post`, which keys on the URL: other hosts carry "openai" in
+    their name without being the API, such as the one tiktoken downloads its encodings from.
+    """
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    if not isinstance(host, str):
+        return False
+    host = host.lower().rstrip(".")
+    return host == "api.openai.com" or host.endswith(".openai.azure.com")
+
+
+def _fail_pure(reason: str) -> None:
+    """End a pure replay on a provider request the cassette cannot answer."""
+    msg = f"[halley-shim] REPLAY MISS at call #{_call_index}: {reason}. Pure mode — failing."
+    print(msg, flush=True)
+    _miss_errors.append(msg)
+    _write_served()
+    sys.exit(78)
+
+
 def _check_irreversible_tool(request_body: dict) -> None:
     """Guard: refuse live call if tools in the request are marked irreversible."""
     if not _irreversible_tools:
@@ -191,11 +216,16 @@ def _before_send(request: Any) -> tuple[Any, dict | None]:
     Returns (response, live). A response is the cassette's answer: return it and send
     nothing. Otherwise send the request; when `live` is not None it is a hybrid miss,
     and `_after_live` records the provider's answer. A pure miss exits here.
+
+    Only a JSON POST can be answered from a cassette. In pure mode any other request to a
+    provider host is a miss too: a GET, a multipart upload.
     """
     global _call_index
 
     request_body = _parse_request_body(request) if _is_openai_post(request) else None
     if request_body is None:
+        if _mode == "pure" and _is_provider_host(request.url.host):
+            _fail_pure(f"{request.method} {request.url} is not a JSON POST, and only those are recorded")
         return None, None
 
     match_key = canonical_hash(request_body)
@@ -242,15 +272,7 @@ def _before_send(request: Any) -> tuple[Any, dict | None]:
 
     # ── MISS ──
     if _mode == "pure":
-        msg = (
-            f"[halley-shim] REPLAY MISS at call #{_call_index}: "
-            f"match_key={match_key[:16]}... not found in cassette "
-            f"(or cursor exhausted). Pure mode — failing."
-        )
-        print(msg, flush=True)
-        _miss_errors.append(msg)
-        _write_served()
-        sys.exit(78)
+        _fail_pure(f"match_key={match_key[:16]}... not found in cassette (or cursor exhausted)")
 
     # ── HYBRID MISS: live call ──
     _check_irreversible_tool(request_body)

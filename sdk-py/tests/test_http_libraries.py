@@ -1,4 +1,5 @@
-"""The shim sees calls made through either HTTP library, sync or async.
+"""The shim sees calls made through either HTTP library, sync or async, and pure mode lets
+no request reach a provider host.
 
 No test can reach a provider. Clients get a mock transport, which fails the test when a
 request should have been answered from the cassette.
@@ -6,6 +7,8 @@ request should have been answered from the cassette.
 
 import asyncio
 import json
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -221,6 +224,60 @@ def test_a_request_subclass_resolves_to_its_library(name):
 
 @libraries
 @clients
+@pytest.mark.parametrize("request_", [{"method": "GET"}, {"method": "POST", "files": {"file": b"audio"}}],
+                         ids=["get", "multipart"])
+def test_pure_mode_fails_a_provider_request_it_cannot_answer(name, kind, request_, replay):
+    lib = pytest.importorskip(name)
+    replay()
+
+    with pytest.raises(SystemExit) as exit_:
+        _call(lib, kind, lib.MockTransport(_network_reached), **request_)
+
+    assert exit_.value.code == 78
+    assert "is not a JSON POST" in replayer.get_miss_errors()[0]
+
+
+@libraries
+@clients
+def test_pure_mode_forwards_requests_to_other_hosts(name, kind, replay):
+    lib = pytest.importorskip(name)
+    replay()
+
+    response = _call(lib, kind, _answers(lib, text="page"), method="GET",
+                     url="https://docs.invalid/guides/openai-quickstart")
+
+    assert response.text == "page"
+
+
+@libraries
+@clients
+def test_hybrid_mode_forwards_a_provider_request_it_cannot_record(name, kind, replay):
+    lib = pytest.importorskip(name)
+    replay("hybrid")
+
+    response = _call(lib, kind, _answers(lib, json={"data": []}), method="GET",
+                     url="https://api.openai.com/v1/models")
+
+    assert response.json() == {"data": []}
+    assert replayer.get_served() == []
+
+
+@pytest.mark.parametrize("host, expected", [
+    ("api.openai.com", True),
+    ("API.OpenAI.com.", True),
+    (b"api.openai.com", True),
+    ("my-resource.openai.azure.com", True),
+    ("openaipublic.blob.core.windows.net", False),
+    ("openai.invalid", False),
+    ("localhost", False),
+    (None, False),
+])
+def test_provider_hosts(host, expected):
+    assert replayer._is_provider_host(host) is expected
+
+
+@libraries
+@clients
 def test_record_forwards_a_streamed_response_uncaptured(name, kind, record):
     lib = pytest.importorskip(name)
 
@@ -255,3 +312,23 @@ def test_a_response_from_outside_the_libraries_does_not_break_recording(record):
     recorder._capture(REQUEST, foreign, started_at_ms=0)
 
     assert _recorded() == [(REQUEST, None)]
+
+
+# ── Real processes ───────────────────────────────────────────────────────
+
+
+def _run(script: str, **env: str) -> subprocess.CompletedProcess:
+    env = {"PATH": "", "PYTHONPATH": str(Path(__file__).resolve().parents[1]), **env}
+    return subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, env=env)
+
+
+def test_a_pure_miss_exits_78_in_a_real_process(tmp_path):
+    done = _run(
+        "import halley_sdk.auto, httpx\n"
+        "transport = httpx.MockTransport(lambda request: httpx.Response(500))\n"
+        "httpx.Client(transport=transport).post('https://api.openai.com/v1/chat/completions', json={'other': 1})\n",
+        HALLEY_REPLAY=_fixture(tmp_path),
+    )
+
+    assert done.returncode == 78
+    assert "REPLAY MISS at call #0" in done.stdout
