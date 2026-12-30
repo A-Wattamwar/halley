@@ -228,8 +228,18 @@ A recording holds everything typed or read in the session, credentials included.
 
 ## Requirements
 
-The `atif` package needs Python 3.12. Session cassettes are an optional extra of the Python
-package; the record/replay shim keeps working on Python 3.10.
+The session commands are Python. They are an optional extra of the Python package,
+`halley-sdk[session]`, which brings in the `atif` package and needs Python 3.12. A plugin is a
+package installed beside it.
+
+So `halley session` needs an environment: a Python 3.12 or later with the extra and the
+harness's plugin installed. The `halley` command runs it with the interpreter named by
+`HALLEY_PYTHON`, or with `python3` from `PATH`. If that Python is too old, or lacks the extra
+or a plugin for the harness, the command stops and says which.
+
+Today's commands do not need the SDK installed. They put its source directory on `PYTHONPATH`,
+and the two that run Python themselves use `python3` from `PATH`. They stay as they are, and
+the record/replay shim keeps working on Python 3.10.
 
 ## Build order
 
