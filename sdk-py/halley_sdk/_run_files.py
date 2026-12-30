@@ -21,6 +21,7 @@ Stdlib only: the evaluator imports this module in environments that have no HTTP
 import heapq
 import json
 import os
+import time
 import uuid
 from pathlib import Path
 
@@ -41,9 +42,12 @@ def _own_file(path: str, extension: str) -> Path:
     if key not in _own:
         directory = _directory(path)
         directory.mkdir(parents=True, exist_ok=True)
-        # The token keeps a reused pid from reaching an earlier process's file. setdefault,
-        # so threads that get here together settle on one file.
-        _own.setdefault(key, directory / f"{os.getpid()}-{uuid.uuid4().hex[:8]}{extension}")
+        # The name starts with the time the file was made, so the files sort in the order
+        # their processes loaded the shim: `load_served` reads calls that tie on start time in
+        # that order. The token keeps a reused pid from reaching an earlier process's file.
+        # setdefault, so threads that get here together settle on one file.
+        name = f"{time.time_ns():020d}-{os.getpid()}-{uuid.uuid4().hex[:8]}{extension}"
+        _own.setdefault(key, directory / name)
     return _own[key]
 
 
@@ -75,7 +79,8 @@ def load_served(path: str) -> list[dict] | None:
     """The calls every process served, as one list. None when no shim loaded.
 
     The entries of one process keep their order. Processes are interleaved by the time each
-    call started.
+    call started. Calls that started in the same millisecond come in the order their processes
+    loaded the shim, which is the order of the file names.
     """
     files = sorted(_directory(path).glob("*.jsonl"))
     if not files:

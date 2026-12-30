@@ -206,6 +206,18 @@ def test_processes_are_interleaved_by_start_time_and_keep_their_own_order(tmp_pa
     assert [entry["call"] for entry in _run_files.load_served(served)] == ["a1", "b1", "a2", "a3", "b2"]
 
 
+def test_calls_that_tie_on_start_time_come_in_the_order_their_processes_began(tmp_path, as_process):
+    """A parent whose pid sorts after its child's, as text, is still read first."""
+    served = str(tmp_path / "served.json")
+
+    as_process(9998)
+    _run_files.append_served(served, {"call": "parent", "started_at_ms": 10})
+    as_process(10003)
+    _run_files.append_served(served, {"call": "child", "started_at_ms": 10})
+
+    assert [entry["call"] for entry in _run_files.load_served(served)] == ["parent", "child"]
+
+
 def test_threads_of_one_process_share_one_file(tmp_path):
     served = str(tmp_path / "served.json")
     together = threading.Barrier(8)
