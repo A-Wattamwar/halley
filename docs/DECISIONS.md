@@ -1513,6 +1513,11 @@ thread's answer for as long as the agent chose to wait (#4).
 raises `SystemExit`, as before. In any other thread it flushes the standard streams and calls
 `os._exit` with the same status, 78 or 79.
 
+An exception ends a thread alone as well. So from a thread the process is ended whatever the
+report does. If the miss cannot be printed, as on a closed standard output, or the hybrid
+cassette cannot be written, the error is printed on the standard error, if that can be done,
+and the status is the same. In the main thread such an error is raised, as before.
+
 Set aside: stopping the main thread from the worker, with an interrupt or a signal, and forcing
 the status when the process exits. Whether the run then ends is up to the agent, which can
 catch the interrupt or handle the signal itself.

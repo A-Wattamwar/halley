@@ -385,7 +385,9 @@ irreversible-tool guard ends it with 79 the same way. In the main thread the
 shim raises `SystemExit`, so the agent's `finally` blocks and exit handlers
 run. In any other thread `SystemExit` would end that thread alone, so the shim
 flushes the standard streams and ends the process at once. Nothing else of the
-agent's runs then: no `finally` block and no exit handler.
+agent's runs then: no `finally` block and no exit handler. The process ends
+there even if the shim cannot print the miss, as on a closed standard output;
+it then says why on the standard error, if it can.
 
 Every Python process the agent starts loads the shim. Each writes the calls it
 serves, as it serves them, to a file of its own, and the run is evaluated on
