@@ -251,6 +251,7 @@ A recording holds everything typed or read in the session, credentials included.
   `core.worktree` or a `--work-tree` option, shows in neither way and is not refused.
   Someone who keeps a home directory in git that way has to have that repository ignore the
   sessions directory.
+- `HALLEY_SESSIONS_DIR` has to hold an absolute path. A `~` in it is not expanded.
 - A cassette's directories are made with mode 700 and its files with 600, whatever the umask
   is, so only the user who recorded can read them.
 - Nothing is uploaded.
