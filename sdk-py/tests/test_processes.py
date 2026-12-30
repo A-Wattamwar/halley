@@ -125,6 +125,42 @@ def test_the_evaluator_writes_the_cost_of_every_process(run_agent, tmp_path):
     assert json.loads(Path(cost).read_text()) == {"hits": 2, "live_calls": 0, "total_cost_usd": 0}
 
 
+def _evaluate_as_the_cli_does(tmp_path, served: str, cost: str):
+    return _run(
+        "import runpy, sys\n"
+        f"sys.argv = ['ci_runner', {str(tmp_path / 'one-call.json')!r}, {served!r}, {cost!r}]\n"
+        "runpy.run_module('halley_sdk.ci_runner', run_name='__main__')\n"
+    )
+
+
+def test_a_cut_cassette_note_does_not_hide_the_results(run_agent, tmp_path):
+    """A process killed while it wrote its note leaves half of one."""
+    served, cost = run_agent(f"{SERVE}\n")
+    notes = Path(f"{cost}.d")
+    notes.mkdir()
+    (notes / "1-cut.json").write_text('{"hybrid_cassette_sl')
+    (notes / "2-whole.json").write_text('{"hybrid_cassette_slug": "one-call-hybrid-1"}')
+
+    done = _evaluate_as_the_cli_does(tmp_path, served, cost)
+
+    assert done.returncode == 0, done.stderr
+    assert [(row["invariant_name"], row["passed"]) for row in json.loads(done.stdout)] == [("no_invariants", True)]
+    assert json.loads(Path(cost).read_text()) == {
+        "hits": 1, "live_calls": 0, "total_cost_usd": 0, "hybrid_cassette_slug": "one-call-hybrid-1",
+    }
+
+
+def test_a_cost_file_that_cannot_be_written_does_not_hide_the_results(run_agent, tmp_path):
+    served, cost = run_agent(f"{SERVE}\n")
+    Path(cost).mkdir()
+
+    done = _evaluate_as_the_cli_does(tmp_path, served, cost)
+
+    assert done.returncode == 0, done.stderr
+    assert [(row["invariant_name"], row["passed"]) for row in json.loads(done.stdout)] == [("no_invariants", True)]
+    assert "cost summary not written" in done.stderr
+
+
 # ── The shim, in this process ────────────────────────────────────────────
 
 

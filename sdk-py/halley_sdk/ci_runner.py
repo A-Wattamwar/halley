@@ -93,9 +93,14 @@ if __name__ == "__main__":
     # Read once, so the results and the cost summary describe the same entries.
     served = load_served(sys.argv[2])
     results = _evaluate(sys.argv[1], served)
-    if len(sys.argv) == 4:
-        # The run's cost, for the CLI's hybrid summary.
-        with open(sys.argv[3], "w") as f:
-            json.dump(cost_summary(served or [], sys.argv[3]), f)
     json.dump(results, sys.stdout, indent=2)
     print()
+    if len(sys.argv) == 4:
+        # The run's cost, for the CLI's hybrid summary. Written after the results, and a
+        # failure is only reported: the cost bookkeeping must not hide what the replay was
+        # evaluated to.
+        try:
+            with open(sys.argv[3], "w") as f:
+                json.dump(cost_summary(served or [], sys.argv[3]), f)
+        except OSError as error:
+            print(f"[halley] cost summary not written: {error}", file=sys.stderr)

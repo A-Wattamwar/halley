@@ -108,10 +108,14 @@ def cost_summary(served: list[dict], path: str) -> dict:
         "live_calls": len(live),
         "total_cost_usd": sum(entry.get("cost_usd", 0.0) for entry in live),
     }
-    slugs = [
-        json.loads(file.read_text())["hybrid_cassette_slug"]
-        for file in sorted(_directory(path).glob("*.json"))
-    ]
+    slugs = []
+    for file in sorted(_directory(path).glob("*.json")):
+        # A process killed while it wrote its note leaves one that does not parse. The cassette
+        # it names is then not known, and the counts above do not depend on it.
+        try:
+            slugs.append(json.loads(file.read_text())["hybrid_cassette_slug"])
+        except (ValueError, KeyError, TypeError):
+            continue
     if slugs:
         summary["hybrid_cassette_slug"] = ", ".join(slugs)
     return summary
