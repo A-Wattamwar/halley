@@ -1547,3 +1547,24 @@ shim is used without the CLI too, and would then write nothing.
 process is killed, no fixture is written and its directory of calls stays in the temporary
 directory. Two Python processes that a launcher which is not Python starts are two recordings,
 as before.
+
+### D62. A child forked from a thread ends at once on a miss, as the thread would.
+
+A child made by `os.fork()` in a thread has one thread, the one that forked, and Python makes it
+the child's main thread. `_end_run` took a miss there for a miss in the main thread and raised
+`SystemExit`. The child is still in the thread's function, so `SystemExit` ended it with 0 (#19).
+
+`_end_run` now compares the current thread with the main thread the process had when the shim
+loaded, kept in `_main_thread_at_load`. A child forked from that thread keeps it and still
+raises `SystemExit`. Any other thread ends the process at once, as in D60.
+
+Set aside: ending every forked child at once, by comparing the pid with the one the shim loaded
+in. A child forked from the main thread would lose its `finally` blocks and exit handlers for
+nothing, since `SystemExit` ends it with the status. Also set aside: telling a thread by its
+class, `threading._MainThread`, which is private. A child forked from a thread that `_thread`
+started gets a new `_MainThread`, so that test misses it.
+
+**Tradeoff:** a child forked from a thread that loads the shim itself, after the fork, is still
+taken for a main thread, and a miss there ends it with 0. A child that `multiprocessing` forks
+from a thread already ended with the status, since `multiprocessing` catches `SystemExit`; it
+now ends at once, and its `finally` blocks no longer run.
