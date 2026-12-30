@@ -242,7 +242,9 @@ A recording holds everything typed or read in the session, credentials included.
 
 - Cassettes are written under `~/.halley/sessions/`, or the directory named by
   `HALLEY_SESSIONS_DIR`. That directory can be inside a git work tree. `record` then refuses
-  to write, unless git ignores the path.
+  to write, unless git ignores the path. It checks each time it runs, and it checks the
+  default directory as it does any other, since a home directory can be a work tree. Where it
+  cannot ask git, it refuses a directory that has a `.git` above it.
 - A cassette's directories are made with mode 700 and its files with 600, whatever the umask
   is, so only the user who recorded can read them.
 - Nothing is uploaded.
