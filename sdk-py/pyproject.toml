@@ -12,4 +12,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "httpx2>=2.12"]
+dev = [
+    "pytest>=7",
+    "httpx2>=2.12",
+    # Session cassettes are derived with the `atif` package, which needs Python 3.12.
+    # Where it is missing, the tests that need it are skipped.
+    "atif[pydantic]>=2.0,<2.1; python_version >= '3.12'",
+]
