@@ -1587,3 +1587,28 @@ from such a thread that loads the shim itself, after the fork, still ends with 0
 from a thread does not run its exit handlers, as before. A worker's `SystemExit` that
 `ProcessPoolExecutor` raises in one of the agent's own threads ends that thread alone, as before
 this change.
+
+### D63. Each run of the CLI has a temporary directory of its own, removed when it ends.
+
+Each `halley record`, `ci`, `diff` and `bisect` made `<tmp>/halley-shim-<pid>/` and never
+removed it (#7). After a replay it held the calls served, prompts and responses included, with
+mode 755. Its name came from the pid alone, so a later run given that pid took over what an
+earlier run left. A `bisect` left one for each `ci` it ran.
+
+The directory is now `halley-shim-<pid>-<token>`, made with mode 700 by `DirBuilder::create`,
+which fails if the name is taken; another token is then tried. The token comes from std's
+`RandomState`, which is seeded from the system's randomness. The directory belongs to
+`ResolvedPaths` and is removed when that is dropped, so the commands give back the status to
+exit with instead of calling `std::process::exit`, which runs no destructor. `--keep-temp` keeps
+it and says where it is.
+
+Set aside: the `tempfile` crate. It does the same, and would add `tempfile`, `fastrand`,
+`once_cell` and `rustix` to the lock file, for about sixty lines of std. Also set aside:
+catching Ctrl-C to remove the directory. The agent gets the same signal and may still be writing
+to the directory, so the CLI would have to wait for it, and the `ctrlc` crate would be a new
+dependency.
+
+**Tradeoff:** a run that is killed, or interrupted with Ctrl-C, leaves its directory, now
+readable by its owner alone. A directory that cannot be removed, such as one the agent made
+unreadable inside, stays, and the CLI says so on the standard error. A recording's own directory
+of calls (D61) is made by the shim, outside this one, and is not covered here.
