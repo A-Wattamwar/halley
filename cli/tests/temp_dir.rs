@@ -140,16 +140,13 @@ fn a_diff_that_fails_leaves_nothing() {
 #[test]
 fn a_bisect_that_stops_leaves_nothing() {
     let project = Project::new("bisect-fail", 0);
-    let not_a_repository = project.root.join("fixtures");
-    let done = project.halley(&[
-        "bisect",
-        "empty",
-        "--repo",
-        not_a_repository.to_str().unwrap(),
-    ]);
+    // A repository that is not there stops `bisect` before it runs git. A directory that is
+    // there could be inside a work tree, and `bisect` would check out that tree's commits.
+    let not_there = project.root.join("no-such-repository");
+    let done = project.halley(&["bisect", "empty", "--repo", not_there.to_str().unwrap()]);
     assert_eq!(done.status.code(), Some(1), "{}", stderr(&done));
     assert!(
-        stderr(&done).contains("is not a git repository"),
+        stderr(&done).contains("canonicalizing --repo path"),
         "{}",
         stderr(&done)
     );
