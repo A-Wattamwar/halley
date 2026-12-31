@@ -167,14 +167,120 @@ def _fork_and_call(call: str, in_a_thread: bool) -> str:
     return script + "fork_and_call()\n"
 
 
+CHILD_MISS = f"{CHILD_CLIENT}.post({URL!r}, json={{'other': 1}}).raise_for_status()"
+
+
 @needs_fork
 def test_a_miss_in_a_child_forked_from_a_thread_ends_the_child_with_78(tmp_path):
-    call = f"{CHILD_CLIENT}.post({URL!r}, json={{'other': 1}}).raise_for_status()"
-    done = _run(_fork_and_call(call, in_a_thread=True), HALLEY_REPLAY=_fixture(tmp_path))
+    """The child unwinds to the end of the thread's function, then ends: its exit handlers do
+    not run, as they do not when such a child returns from that function."""
+    done = _run(_fork_and_call(CHILD_MISS, in_a_thread=True), HALLEY_REPLAY=_fixture(tmp_path))
 
     assert "REPLAY MISS at call #0" in done.stdout
     assert "child exited with 78" in done.stdout
-    assert "finally ran" not in done.stdout
+    assert "finally ran" in done.stdout
+    assert "exit handler ran" not in done.stdout
+
+
+@needs_fork
+def test_a_child_forked_from_a_thread_that_loads_the_shim_itself_ends_with_78(tmp_path):
+    script = _fork_and_call(CHILD_MISS, in_a_thread=True).replace(
+        "import atexit, halley_sdk.auto, httpx,", "import atexit, httpx,"
+    ).replace("    if pid == 0:\n", "    if pid == 0:\n        import halley_sdk.auto\n")
+    done = _run(script, HALLEY_REPLAY=_fixture(tmp_path))
+
+    assert "REPLAY mode=pure active" in done.stdout
+    assert "child exited with 78" in done.stdout
+
+
+@needs_fork
+def test_a_miss_in_a_pool_worker_forked_from_a_thread_fails_the_run(tmp_path):
+    """`ProcessPoolExecutor` passes the worker's `SystemExit` to the process that reads the
+    result, so it reaches the agent's main thread, past an `except Exception`."""
+    done = _run(
+        "import halley_sdk.auto, httpx, threading, warnings\n"
+        "import multiprocessing\n"
+        "from concurrent.futures import ProcessPoolExecutor\n"
+        "warnings.simplefilter('ignore', DeprecationWarning)\n"
+        "def miss():\n"
+        f"    {CHILD_MISS}\n"
+        "pool = ProcessPoolExecutor(1, mp_context=multiprocessing.get_context('fork'))\n"
+        "futures = []\n"
+        "# The worker is forked from this thread, on the first submit.\n"
+        "thread = threading.Thread(target=lambda: futures.append(pool.submit(miss)))\n"
+        "thread.start()\n"
+        "thread.join()\n"
+        "try:\n"
+        "    futures[0].result()\n"
+        "except Exception as error:\n"
+        "    print('agent caught', type(error).__name__, flush=True)\n"
+        "print('agent went on', flush=True)\n",
+        HALLEY_REPLAY=_fixture(tmp_path),
+    )
+
+    assert done.returncode == 78, done.stdout + done.stderr
+    assert "agent went on" not in done.stdout
+
+
+@needs_fork
+def test_a_miss_in_a_child_forked_from_a_thread_threading_did_not_start_ends_the_child_with_78(tmp_path):
+    done = _run(
+        "import _thread, halley_sdk.auto, httpx, os, threading, warnings\n"
+        "warnings.simplefilter('ignore', DeprecationWarning)\n"
+        "done = threading.Event()\n"
+        "def fork_and_call():\n"
+        "    pid = os.fork()\n"
+        "    if pid == 0:\n"
+        f"        {CHILD_MISS}\n"
+        "        os._exit(3)\n"
+        "    _, status = os.waitpid(pid, 0)\n"
+        "    print('child exited with', os.waitstatus_to_exitcode(status), flush=True)\n"
+        "    done.set()\n"
+        "_thread.start_new_thread(fork_and_call, ())\n"
+        "done.wait(20)\n",
+        HALLEY_REPLAY=_fixture(tmp_path),
+    )
+
+    assert "child exited with 78" in done.stdout
+
+
+@needs_fork
+def test_a_miss_in_a_grandchild_forked_from_the_main_thread_of_a_child_forked_from_a_thread(tmp_path):
+    """The grandchild's main thread is the thread its parent was forked from, so it too is
+    still in that thread's function."""
+    grandchild = (
+        "pid = os.fork()\n"
+        "            if pid == 0:\n"
+        "                try:\n"
+        f"                    {CHILD_MISS}\n"
+        "                finally:\n"
+        "                    print('grandchild finally ran', flush=True)\n"
+        "                os._exit(3)\n"
+        "            _, status = os.waitpid(pid, 0)\n"
+        "            print('grandchild exited with', os.waitstatus_to_exitcode(status), flush=True)"
+    )
+    done = _run(_fork_and_call(grandchild, in_a_thread=True), HALLEY_REPLAY=_fixture(tmp_path))
+
+    assert "grandchild exited with 78" in done.stdout
+    assert "grandchild finally ran" in done.stdout
+    assert "child exited with 3" in done.stdout
+
+
+@needs_fork
+def test_an_error_of_the_agents_own_in_a_child_forked_from_a_thread_is_still_reported(tmp_path):
+    """The hook that ends such a child on a miss hands anything else to the hook before it."""
+    call = (
+        "try:\n"
+        f"                {CHILD_MISS}\n"
+        "            except SystemExit:\n"
+        "                print('agent caught the miss', flush=True)\n"
+        "            raise ValueError('an error of the agent')"
+    )
+    done = _run(_fork_and_call(call, in_a_thread=True), HALLEY_REPLAY=_fixture(tmp_path))
+
+    assert "agent caught the miss" in done.stdout
+    assert "ValueError: an error of the agent" in done.stderr
+    assert "child exited with 0" in done.stdout
 
 
 @needs_fork

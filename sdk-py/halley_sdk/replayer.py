@@ -130,6 +130,15 @@ _written: bool = False
 # from any other thread has that thread as its main thread, and is still in its function.
 _main_thread_at_load = threading.main_thread()
 
+# The classes `threading` gives a main thread and a thread it did not start. Neither runs in
+# `threading`'s own start-up code, so no `threading.excepthook` sees what such a thread raises.
+_NOT_STARTED_BY_THREADING = tuple(
+    cls for cls in (getattr(threading, "_MainThread", None), getattr(threading, "_DummyThread", None))
+    if isinstance(cls, type)
+)
+# The `SystemExit` raised in a child forked from a thread, for the hook that ends the child.
+_ending: SystemExit | None = None
+
 # Irreversible tool config: set from env HALLEY_IRREVERSIBLE_TOOLS (comma-sep)
 _irreversible_tools: set[str] = set()
 
@@ -168,30 +177,71 @@ def _end_run(status: int, message: str) -> None:
     the answer and exit 0, or wait for the thread for ever. So the process is ended at once
     from there: the standard streams are flushed, and nothing else of the agent's runs.
 
-    A child forked from a thread counts as that thread. Python makes the thread the child's
-    main thread, but the child is still in the thread's function, and `SystemExit` there ends
-    the child with 0.
+    A child forked from a thread is still in the thread's function, though Python makes the
+    thread the child's main thread. `SystemExit` that reaches the end of that function ends the
+    child with 0. So the shim raises it, for code that passes it on, as `ProcessPoolExecutor`
+    passes it to the process that waits for the result, and ends the child with `status` if it
+    reaches the end of the thread: see `_raise_in_forked_thread`. A child forked from a thread
+    `threading` did not start is ended at once, as a thread is.
 
     An exception ends a thread alone as well. So from a thread the process is ended whatever
     the report does: a standard output that is closed, or a hybrid cassette that cannot be
     written, is told on the standard error if it can be, and the status is the same.
     """
-    if threading.current_thread() is _main_thread_at_load:
+    current = threading.current_thread()
+    if current is threading.main_thread() and not isinstance(current, _NOT_STARTED_BY_THREADING):
+        _raise_in_forked_thread(status, message)
+    if current is _main_thread_at_load:
         _report_end(message)
         sys.exit(status)
     try:
-        try:
-            _report_end(message)
-        except Exception:
-            traceback.print_exc()
-        for stream in (sys.stdout, sys.stderr):
-            try:
-                stream.flush()
-            except Exception:
-                # A stream that is closed, or is not there, must not keep the run alive.
-                pass
+        _report_end_safely(message)
     finally:
         os._exit(status)
+
+
+def _report_end_safely(message: str) -> None:
+    """Report, and flush the standard streams, whatever either does."""
+    try:
+        _report_end(message)
+    except Exception:
+        traceback.print_exc()
+    _flush_streams()
+
+
+def _flush_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:
+            # A stream that is closed, or is not there, must not keep the run alive.
+            pass
+
+
+def _raise_in_forked_thread(status: int, message: str) -> None:
+    """Raise `SystemExit(status)` in a child forked from a thread, and end the child with
+    `status` if it reaches the end of the thread.
+
+    `threading` hands what ends a thread's function to `threading.excepthook`, which ignores
+    `SystemExit`. The hook is wrapped here, in the child only: it ends the child, with the
+    standard streams flushed, when it is given the `SystemExit` raised here. The agent's
+    `finally` blocks run on the way. Its exit handlers do not, as they did not before.
+    """
+    global _ending
+    _report_end_safely(message)
+    _ending = SystemExit(status)
+    previous = threading.excepthook
+    if not getattr(previous, "_ends_forked_thread", False):
+
+        def end_forked_thread(args: Any) -> None:
+            if _ending is not None and args.exc_value is _ending:
+                _flush_streams()
+                os._exit(_ending.code)
+            previous(args)
+
+        end_forked_thread._ends_forked_thread = True
+        threading.excepthook = end_forked_thread
+    raise _ending
 
 
 def _report_end(message: str) -> None:
