@@ -1,15 +1,20 @@
 """A recording keeps the calls of every process that made one.
 
 Every Python process the agent starts loads the shim. Each keeps its calls in a file of its
-own, and the first process of the recording writes the fixture from the calls of all of them.
+own, and writes the fixture from the calls of all of them when it exits.
 
 The real-process tests put a `sitecustomize.py` on PYTHONPATH, as the CLI does, so that a
 child process loads the shim without importing it. No test can reach a provider: every client
 has a transport that answers the call itself.
 """
 
+import errno
 import json
 import os
+import shlex
+import shutil
+import sys
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
@@ -49,7 +54,7 @@ def record(tmp_path):
     (site / "sitecustomize.py").write_text("import halley_sdk.auto\n")
     sdk = Path(__file__).resolve().parents[1]
 
-    def run(script: str, slug: str | None = SLUG):
+    def run(script: str, slug: str | None = SLUG, leaves_calls: bool = False):
         done = _run(
             POST + "import os, subprocess, sys\n" + script,
             PYTHONPATH=f"{site}{os.pathsep}{sdk}",
@@ -59,8 +64,9 @@ def record(tmp_path):
             **({"HALLEY_FIXTURE_SLUG": slug} if slug else {}),
         )
         assert done.returncode == 0, done.stdout + done.stderr
-        # The recording's own directory is under TMPDIR, and is gone once the fixture is written.
-        assert list(temp.iterdir()) == []
+        # The recording's own directory is under TMPDIR, and is gone once the fixture is written,
+        # unless the last process to leave it did not run its exit handlers.
+        assert (list(temp.iterdir()) != []) == leaves_calls
         return prompts(fixtures), done
 
     return run
@@ -144,8 +150,8 @@ def test_a_forked_child_that_leaves_without_exit_handlers_is_recorded(record):
 
 
 @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
-def test_a_forked_child_that_runs_its_exit_handlers_writes_no_fixture_of_its_own(record):
-    recorded, done = record(
+def test_a_forked_child_that_runs_its_exit_handlers_writes_no_fixture_of_its_own(record, tmp_path):
+    recorded, _ = record(
         "post('before the fork')\n"
         "pid = os.fork()\n"
         "if pid == 0:\n"
@@ -156,27 +162,94 @@ def test_a_forked_child_that_runs_its_exit_handlers_writes_no_fixture_of_its_own
     )
 
     assert recorded == ["before the fork", "in the forked child", "after the child"]
-    assert done.stdout.count("wrote ") == 1
+    assert [f.name for f in (tmp_path / "fixtures").glob("*.json")] == [f"{SLUG}.json"]
+
+
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+def test_a_forked_child_that_outlives_its_parent_is_recorded(record):
+    recorded, _ = record(
+        "post('before the fork')\n"
+        "if os.fork() == 0:\n"
+        "    import time\n"
+        "    time.sleep(1)\n"
+        "    post('in the child, after the parent has exited')\n"
+        "    sys.exit(0)\n"
+    )
+
+    assert recorded == ["before the fork", "in the child, after the parent has exited"]
 
 
 def test_a_process_that_replaces_itself_still_writes_the_fixture(record):
-    """`exec` keeps the pid and the environment: the new program is the first process still."""
+    """`exec` keeps the environment: the new program takes up the recording."""
     agent = POST + "post('after exec')"
     recorded, _ = record(f"sys.stdout.flush()\nos.execv(sys.executable, [sys.executable, '-c', {agent!r}])\n")
 
     assert recorded == ["after exec"]
 
 
-def test_a_call_made_after_the_first_process_has_exited_is_reported_not_recorded(record):
-    """The child's stdin closes when the parent exits, which is after the parent's exit handlers."""
-    late = POST + "import sys\nsys.stdin.read()\npost('too late')\nprint('child finished')"
+@pytest.mark.skipif(not os.path.exists("/bin/sh"), reason="needs /bin/sh")
+def test_a_first_process_that_replaces_itself_with_a_shell_has_its_childs_calls_written(record):
+    """As `python -m dotenv run -- sh -c 'python agent.py'` does. `; true` keeps the shell from
+    replacing itself with the agent, as some shells do with a last command."""
+    agent = f"{shlex.quote(sys.executable)} -c {shlex.quote(POST + 'post(chr(97))')}; true"
+    recorded, _ = record(f"sys.stdout.flush()\nos.execv('/bin/sh', ['sh', '-c', {agent!r}])\n")
+
+    assert recorded == ["a"]
+
+
+def test_a_first_process_that_leaves_without_exit_handlers_has_its_childs_calls_written(record):
+    """Its directory of calls stays: no process of the recording is left to remove it."""
+    recorded, _ = record(
+        child("post('from the agent')") + "\nsys.stdout.flush()\nos._exit(0)\n", leaves_calls=True
+    )
+
+    assert recorded == ["from the agent"]
+
+
+def test_a_call_a_child_makes_after_its_parent_has_exited_is_recorded(record, tmp_path):
+    """The child's stdin closes when the parent exits, which is after the parent's exit handlers.
+    The parent waits until the child has loaded the shim."""
+    ready = str(tmp_path / "ready")
+    late = POST + f"import sys\nopen({ready!r}, 'w').close()\nsys.stdin.read()\npost('later')\nprint('child finished')"
     recorded, done = record(
+        "import time\n"
         "post('from the parent')\n"
         f"subprocess.Popen([sys.executable, '-c', {late!r}], stdin=subprocess.PIPE)\n"
+        f"while not os.path.exists({ready!r}):\n"
+        "    time.sleep(0.01)\n"
+    )
+
+    assert recorded == ["from the parent", "later"]
+    assert "child finished" in done.stdout
+
+
+def test_a_child_asked_for_a_fixture_of_its_own_writes_it(record, tmp_path):
+    inner = tmp_path / "inner"
+    inner_agent = POST + "post('inner')"
+    recorded, _ = record(
+        "post('outer')\n"
+        f"env = dict(os.environ, HALLEY_FIXTURES_DIR={str(inner)!r}, HALLEY_FIXTURE_SLUG='inner')\n"
+        f"subprocess.run([sys.executable, '-c', {inner_agent!r}], env=env, check=True)\n"
+        "post('outer again')\n"
+    )
+
+    assert recorded == ["outer", "outer again"]
+    assert prompts(inner, "inner") == ["inner"]
+
+
+@pytest.mark.skipif(not os.path.exists("/bin/sh"), reason="needs /bin/sh")
+def test_a_child_started_after_the_recording_has_ended_records_nothing(record):
+    """A fixture written again from that child's calls alone would lose the others. The child
+    is started through a shell, so that its Python loads the shim after the parent has exited."""
+    late = POST + "post('too late')\nprint('child finished')"
+    shell = 'sleep 1; exec "$0" -c "$1"'
+    recorded, done = record(
+        "post('from the parent')\n"
+        f"subprocess.Popen(['/bin/sh', '-c', {shell!r}, sys.executable, {late!r}])\n"
     )
 
     assert recorded == ["from the parent"]
-    assert "call #0 is not in the recording" in done.stdout
+    assert "call #0 is not recorded: every other process of its recording has exited" in done.stdout
     assert "child finished" in done.stdout
 
 
@@ -185,22 +258,34 @@ def test_a_call_made_after_the_first_process_has_exited_is_reported_not_recorded
 
 @pytest.fixture
 def recording(tmp_path, monkeypatch):
-    """Start recording in this process as the first, or as a process started by `first`."""
-    calls = str(tmp_path / "given" / "calls")
-    _run_files.start_recording(calls)
+    """Start recording in this process, as the first of a recording."""
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr("tempfile.tempdir", None)
     monkeypatch.setenv("HALLEY_FIXTURES_DIR", str(tmp_path / "fixtures"))
     monkeypatch.setenv("HALLEY_FIXTURE_SLUG", SLUG)
-    monkeypatch.setenv(recorder.CALLS_VAR, calls)
+    monkeypatch.delenv(recorder.CALLS_VAR, raising=False)
 
-    def start(first: int | None = None) -> str:
-        monkeypatch.setenv(recorder.FIRST_VAR, str(first or os.getpid()))
+    def start() -> str:
         with patch("atexit.register"):
             recorder.patch()
-        return calls
+        return recorder._calls
 
     yield start
     recorder.unpatch()
     recorder._observations.clear()
+    _run_files._forget_memberships()
+
+
+def another_member(calls: str) -> int:
+    """Another running process of the recording: hold a member's lock, as it would."""
+    import fcntl
+
+    held = os.open(f"{calls}.d/{os.getpid() + 1}.member", os.O_WRONLY | os.O_CREAT, 0o600)
+    fcntl.flock(held, fcntl.LOCK_EX)
+    return held
+
+
+needs_fcntl = pytest.mark.skipif(_run_files.fcntl is None, reason="needs fcntl")
 
 
 def test_a_call_is_on_disk_as_soon_as_it_is_recorded(recording):
@@ -213,20 +298,38 @@ def test_a_call_is_on_disk_as_soon_as_it_is_recorded(recording):
     assert [call["output_body"] for call in _run_files.load_recorded(calls)] == [RECORDED]
 
 
-def test_a_process_that_is_not_the_first_writes_no_fixture(recording, tmp_path):
+@needs_fcntl
+def test_a_process_that_leaves_before_another_writes_the_fixture_and_keeps_the_calls(recording, tmp_path):
     httpx = pytest.importorskip("httpx")
-    calls = recording(first=os.getpid() + 1)
+    calls = recording()
+    held = another_member(calls)
 
     _call(httpx, "Client", _answers(httpx, json=RECORDED))
     recorder._on_exit()
+    os.close(held)
 
-    assert not (tmp_path / "fixtures").exists()
+    assert len(json.loads((tmp_path / "fixtures" / f"{SLUG}.json").read_text())["observations"]) == 1
     assert len(_run_files.load_recorded(calls)) == 1
 
 
-def test_the_first_process_writes_the_fixture_and_removes_the_calls(recording, tmp_path):
+@needs_fcntl
+def test_a_process_with_no_call_that_leaves_before_another_writes_nothing(recording, tmp_path):
+    calls = recording()
+    held = another_member(calls)
+
+    recorder._on_exit()
+    os.close(held)
+
+    assert not (tmp_path / "fixtures").exists()
+    assert Path(f"{calls}.d").is_dir()
+
+
+@needs_fcntl
+def test_the_last_process_to_leave_writes_the_fixture_and_removes_the_calls(recording, tmp_path):
     httpx = pytest.importorskip("httpx")
     calls = recording()
+    # A member whose process is gone, as one that was killed leaves it: its lock is not held.
+    Path(f"{calls}.d/{os.getpid() + 1}.member").touch()
 
     _call(httpx, "Client", _answers(httpx, json=RECORDED))
     recorder._on_exit()
@@ -234,24 +337,84 @@ def test_the_first_process_writes_the_fixture_and_removes_the_calls(recording, t
     fixture = json.loads((tmp_path / "fixtures" / f"{SLUG}.json").read_text())
     assert fixture["source_run_id"] == recorder._run_id
     assert len(fixture["observations"]) == 1
+    assert list(tmp_path.glob("halley-record-*")) == []
+
+
+def test_a_call_that_cannot_be_kept_does_not_fail_the_agents_call(recording, capsys):
+    httpx = pytest.importorskip("httpx")
+    recording()
+
+    def full(path, call):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    with patch.object(_run_files, "append_recorded", full):
+        response = _call(httpx, "Client", _answers(httpx, json=RECORDED))
+
+    assert response.json() == RECORDED
+    assert "call #0 is not in the recording" in capsys.readouterr().err
+
+
+def test_a_fixture_that_cannot_be_written_leaves_the_calls(recording, monkeypatch, capsys):
+    httpx = pytest.importorskip("httpx")
+    calls = recording()
+    _call(httpx, "Client", _answers(httpx, json=RECORDED))
+
+    def fails(**kwargs):
+        raise OSError("the fixture cannot be written")
+
+    monkeypatch.setattr(recorder, "write_fixture", fails)
+    with pytest.raises(OSError, match="cannot be written"):
+        recorder._on_exit()
+
+    assert len(_run_files.load_recorded(calls)) == 1
+    assert f"The calls are kept in {calls}.d" in capsys.readouterr().err
+
+
+def test_a_call_made_once_the_recording_has_ended_does_not_make_its_directory_again(recording, capsys):
+    httpx = pytest.importorskip("httpx")
+    calls = recording()
+    shutil.rmtree(f"{calls}.d")
+
+    _call(httpx, "Client", _answers(httpx, json=RECORDED))
+
     assert not Path(f"{calls}.d").exists()
-    # The directory around the calls was given to the shim, not made by it, and stays.
-    assert Path(calls).parent.is_dir()
+    assert "call #0 is not in the recording" in capsys.readouterr().out
+
+
+def test_the_fixture_goes_where_it_was_asked_for_when_the_process_has_moved(recording, tmp_path, monkeypatch):
+    httpx = pytest.importorskip("httpx")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HALLEY_FIXTURES_DIR", "relative")
+    recording()
+    _call(httpx, "Client", _answers(httpx, json=RECORDED))
+    (tmp_path / "elsewhere").mkdir()
+    monkeypatch.chdir(tmp_path / "elsewhere")
+
+    recorder._on_exit()
+
+    assert (tmp_path / "relative" / f"{SLUG}.json").exists()
+
+
+@needs_fcntl
+def test_a_process_waits_for_another_that_is_writing_the_fixture(recording, tmp_path):
+    import fcntl
+
+    httpx = pytest.importorskip("httpx")
+    calls = recording()
+    _call(httpx, "Client", _answers(httpx, json=RECORDED))
+    writing = os.open(f"{calls}.d/.lock", os.O_WRONLY)
+    fcntl.flock(writing, fcntl.LOCK_EX)
+
+    leaving = threading.Thread(target=recorder._on_exit)
+    leaving.start()
+    leaving.join(0.5)
+    waited = leaving.is_alive()
+    os.close(writing)
+    leaving.join(10)
+
+    assert waited
+    assert (tmp_path / "fixtures" / f"{SLUG}.json").exists()
 
 
 def test_nothing_recorded_reads_as_an_empty_list(tmp_path):
     assert _run_files.load_recorded(str(tmp_path / "nothing")) == []
-
-
-def test_a_first_process_whose_directory_is_gone_makes_a_new_one(tmp_path, monkeypatch):
-    """A pid can come round again: the directory an earlier process of that pid named is not this one's."""
-    monkeypatch.setenv("TMPDIR", str(tmp_path))
-    monkeypatch.setattr("tempfile.tempdir", None)
-    monkeypatch.setenv(recorder.CALLS_VAR, str(tmp_path / "gone" / "calls"))
-    monkeypatch.setenv(recorder.FIRST_VAR, str(os.getpid()))
-
-    calls, first = recorder._join_recording()
-
-    assert first == str(os.getpid())
-    assert Path(f"{calls}.d").is_dir() and Path(calls).parent.parent == tmp_path
-    assert os.environ[recorder.CALLS_VAR] == calls

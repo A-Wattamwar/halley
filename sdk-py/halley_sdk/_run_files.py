@@ -22,19 +22,28 @@ A recording
 -----------
 A recording keeps its calls the same way, under a path its first process makes and names to
 the processes it starts: each appends the calls it records to a file of its own, and
-`load_recorded` reads them back as one list, in the order `load_served` gives. The first
-process writes the fixture from that list when it exits, and removes the directory.
+`load_recorded` reads them back as one list, in the order `load_served` gives. Each process
+also leaves a member file while it runs. When a process leaves, by `leave_recording`, it writes
+the fixture from the calls of all of them, under a lock, so the last to leave writes every call.
+The directory is removed when no other member is still running.
 
 Stdlib only: the evaluator imports this module in environments that have no HTTP library.
 """
 
+import contextlib
 import heapq
 import json
 import os
 import shutil
 import time
 import uuid
+from collections.abc import Callable, Iterator
 from pathlib import Path
+
+try:
+    import fcntl
+except ImportError:  # not POSIX: the processes of a recording do not wait for each other
+    fcntl = None
 
 # This process's file for each path, keyed by (pid, path).
 _own: dict[tuple[int, str], Path] = {}
@@ -44,15 +53,16 @@ def _directory(path: str) -> Path:
     return Path(f"{path}.d")
 
 
-def _own_file(path: str, extension: str) -> Path:
-    """The file this process writes for `path`.
+def _own_file(path: str, extension: str, make: bool = True) -> Path:
+    """The file this process writes for `path`, in a directory made if `make`.
 
     Keyed by pid, so a forked child gets a file of its own, not its parent's.
     """
     key = (os.getpid(), path)
     if key not in _own:
         directory = _directory(path)
-        directory.mkdir(parents=True, exist_ok=True)
+        if make:
+            directory.mkdir(parents=True, exist_ok=True)
         # The name starts with the time the file was made, so the files sort in the order
         # their processes loaded the shim: `load_served` reads calls that tie on start time in
         # that order. The token keeps a reused pid from reaching an earlier process's file.
@@ -101,21 +111,83 @@ def load_served(path: str) -> list[dict] | None:
 
 
 # ── Recorded calls ────────────────────────────────────────────────────────
+#
+# The directory also holds `recording.json`, what `start_recording` was given, a `.lock` taken
+# by a process that joins or leaves, and one `<pid>.member` file for each process of the
+# recording. A member holds an exclusive lock on its file for as long as it can still write.
+# The system drops it when the process exits, however it exits, and when it replaces itself
+# with `exec`: the file is not inherited. A forked child shares its parent's lock.
 
-def start_recording(path: str) -> None:
-    """Make the directory the processes of one recording write their calls to."""
-    _directory(path).mkdir(parents=True)
+_ABOUT = "recording.json"
+_member_fd: dict[str, int] = {}  # this process's member lock, by path
+
+
+def start_recording(path: str, about: dict) -> None:
+    """Make the directory the processes of one recording write their calls to.
+
+    `about` is what each of them needs to write the recording's fixture the same way.
+    """
+    directory = _directory(path)
+    directory.mkdir(parents=True)
+    (directory / _ABOUT).write_text(json.dumps(about))
+
+
+def about_recording(path: str) -> dict | None:
+    """What `start_recording` was given. None when the recording has ended."""
+    try:
+        return json.loads((_directory(path) / _ABOUT).read_text())
+    except (OSError, ValueError):
+        return None
+
+
+@contextlib.contextmanager
+def _locked(path: str) -> Iterator[None]:
+    """Hold the recording's lock. FileNotFoundError when the recording has ended."""
+    held = os.open(_directory(path) / ".lock", os.O_WRONLY | os.O_CREAT, 0o600)
+    try:
+        if fcntl:
+            fcntl.flock(held, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(held)
+
+
+def _member(path: str, pid: int) -> Path:
+    return _directory(path) / f"{pid}.member"
+
+
+def join_recording(path: str) -> bool:
+    """Make this process a member of the recording. False when the recording has ended.
+
+    A forked child does not join: it shares its parent's lock, which the system holds until
+    both have let go of it.
+    """
+    try:
+        with _locked(path):
+            held = os.open(_member(path, os.getpid()), os.O_WRONLY | os.O_CREAT, 0o600)
+            if fcntl:
+                fcntl.flock(held, fcntl.LOCK_EX)
+            _member_fd[path] = held
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _forget_memberships() -> None:
+    """Let go of every recording this process is a member of, as if it had exited. For tests."""
+    for held in _member_fd.values():
+        os.close(held)
+    _member_fd.clear()
 
 
 def append_recorded(path: str, call: dict) -> None:
     """Add one recorded call to this process's file.
 
-    Raises FileNotFoundError when the recording's directory is gone: the fixture has been
+    Raises FileNotFoundError when the recording's directory is gone: its fixture has been
     written, and the directory is not made again for a call that cannot be in it.
     """
-    if not _directory(path).is_dir():
-        raise FileNotFoundError(f"the recording's directory, {_directory(path)}, is gone")
-    append_served(path, call)
+    with open(_own_file(path, ".jsonl", make=False), "a") as f:
+        f.write(json.dumps(call) + "\n")
 
 
 def load_recorded(path: str) -> list[dict]:
@@ -123,9 +195,55 @@ def load_recorded(path: str) -> list[dict]:
     return load_served(path) or []
 
 
-def end_recording(path: str) -> None:
-    """Remove the recording's directory, with the calls in it."""
-    shutil.rmtree(_directory(path), ignore_errors=True)
+def _still_member(member: Path) -> bool:
+    """Whether the process of `member` holds its lock, so can still write."""
+    if not fcntl:
+        return True  # nothing tells: the directory is left rather than removed early
+    try:
+        held = os.open(member, os.O_WRONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(held)
+    return False
+
+
+def leave_recording(path: str, write: Callable[[list[dict]], None]) -> tuple[int, bool]:
+    """This process leaves the recording. `(calls, ended)`: how many calls the recording holds,
+    and whether this process ended it.
+
+    `write` is given every call kept so far, so the fixture holds every call even when the last
+    member leaves without its exit handlers. Under the lock, so that two processes leaving at
+    once do not write at once, and the one that writes last has read last.
+
+    The last member removes the directory, once `write` has returned: if `write` raises, the
+    calls stay. (0, False) when the recording had ended already.
+    """
+    try:
+        with _locked(path):
+            held = _member_fd.pop(path, None)
+            if held is not None:
+                os.close(held)
+            # Still held after this process has let go: a forked child shares it, and is a member.
+            mine = _member(path, os.getpid())
+            if not _still_member(mine):
+                mine.unlink(missing_ok=True)
+            others = [m for m in _directory(path).glob("*.member") if _still_member(m)]
+            calls = load_recorded(path)
+            if calls:
+                write(calls)
+            if others:
+                return len(calls), False
+            shutil.rmtree(_directory(path), ignore_errors=True)
+            return len(calls), True
+    except FileNotFoundError:
+        if about_recording(path) is not None:
+            raise  # from `write`, not from a recording that has ended
+        return 0, False
 
 
 # ── Cost ──────────────────────────────────────────────────────────────────

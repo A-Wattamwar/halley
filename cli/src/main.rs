@@ -208,6 +208,9 @@ fn cmd_record(
     cmd.current_dir(&paths.agent_cwd);
     cmd.env("PYTHONPATH", &paths.pypath);
     cmd.env("HALLEY_RECORD", "1");
+    // A recording of its own, even when this runs inside another: the shim starts one when
+    // it is given none.
+    cmd.env_remove("HALLEY_RECORD_CALLS");
     cmd.env(
         "HALLEY_FIXTURES_DIR",
         paths.fixtures_dir.to_str().unwrap_or("halley/fixtures"),

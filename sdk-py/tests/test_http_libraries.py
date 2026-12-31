@@ -8,7 +8,6 @@ resolver first, so a lookup the guard misses fails the test without leaving the 
 
 import asyncio
 import json
-import os
 import socket
 import subprocess
 import sys
@@ -123,16 +122,16 @@ def replay(tmp_path, monkeypatch):
 
 @pytest.fixture
 def record(tmp_path, monkeypatch):
-    # The recording's calls go under the test's own directory, as if this process had made it.
-    calls = str(tmp_path / "calls")
-    _run_files.start_recording(calls)
-    monkeypatch.setenv(recorder.CALLS_VAR, calls)
-    monkeypatch.setenv(recorder.FIRST_VAR, str(os.getpid()))
+    # The recording this process starts goes under the test's own directory.
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr("tempfile.tempdir", None)
+    monkeypatch.delenv(recorder.CALLS_VAR, raising=False)
     with patch("atexit.register"):
         recorder.patch()
     yield
     recorder.unpatch()
     recorder._observations.clear()
+    _run_files._forget_memberships()
 
 
 def _recorded() -> list:
