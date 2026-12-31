@@ -123,24 +123,32 @@ struct TempDir {
 impl TempDir {
     fn new(keep: bool) -> Result<Self> {
         use std::hash::BuildHasher;
+
+        // `RandomState` is seeded from the system's randomness: a name not to be guessed.
+        let tokens = (0u32..16)
+            .map(|attempt| std::collections::hash_map::RandomState::new().hash_one(attempt));
+        let path = Self::make_in(&std::env::temp_dir(), tokens)?;
+        Ok(Self { path, keep })
+    }
+
+    /// Make the directory in `base`, under the first name that is not taken:
+    /// `halley-shim-<pid>-<token>`, for each of `tokens` in turn.
+    fn make_in(base: &std::path::Path, tokens: impl Iterator<Item = u64>) -> Result<PathBuf> {
         #[cfg(unix)]
         use std::os::unix::fs::DirBuilderExt;
 
-        let base = std::env::temp_dir();
         // A `TMPDIR` that is not there yet is made, as it was when the run's directory was
         // made with `create_dir_all`.
-        std::fs::create_dir_all(&base)
+        std::fs::create_dir_all(base)
             .with_context(|| format!("creating the temporary directory {}", base.display()))?;
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
-        for attempt in 0u32..16 {
-            // `RandomState` is seeded from the system's randomness: a name not to be guessed.
-            let token = std::collections::hash_map::RandomState::new().hash_one(attempt);
+        for token in tokens {
             let path = base.join(format!("halley-shim-{}-{token:016x}", std::process::id()));
             // `create`, not `create_dir_all`: a directory that is there already is not this run's.
             match builder.create(&path) {
-                Ok(()) => return Ok(Self { path, keep }),
+                Ok(()) => return Ok(path),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
                 Err(error) => {
                     return Err(error).with_context(|| {
@@ -1055,4 +1063,75 @@ fn find_sdk_py(start: &std::path::Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TempDir;
+
+    /// A directory of the test's own, removed when it is dropped.
+    struct Base(std::path::PathBuf);
+
+    impl Base {
+        fn new(name: &str) -> Self {
+            use std::hash::BuildHasher;
+            let token = std::collections::hash_map::RandomState::new().hash_one(name);
+            let path = std::env::temp_dir().join(format!("halley-cli-unit-{name}-{token:016x}"));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Base {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_name_that_is_taken_is_passed_over() {
+        let base = Base::new("taken");
+        let taken = base
+            .0
+            .join(format!("halley-shim-{}-{:016x}", std::process::id(), 7));
+        std::fs::create_dir(&taken).unwrap();
+        std::fs::write(taken.join("another-runs"), "kept").unwrap();
+
+        let made = TempDir::make_in(&base.0, [7, 8].into_iter()).unwrap();
+
+        let next = base
+            .0
+            .join(format!("halley-shim-{}-{:016x}", std::process::id(), 8));
+        assert_eq!(made, next);
+        assert!(next.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(taken.join("another-runs")).unwrap(),
+            "kept"
+        );
+    }
+
+    #[test]
+    fn when_every_name_is_taken_no_directory_is_given() {
+        let base = Base::new("all-taken");
+        let taken = base
+            .0
+            .join(format!("halley-shim-{}-{:016x}", std::process::id(), 7));
+        std::fs::create_dir(&taken).unwrap();
+
+        let error = TempDir::make_in(&base.0, [7, 7].into_iter()).unwrap_err();
+
+        assert!(
+            error.to_string().contains("every name tried is taken"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn two_directories_of_one_process_have_two_names() {
+        let first = TempDir::new(false).unwrap();
+        let second = TempDir::new(false).unwrap();
+
+        assert_ne!(first.path, second.path);
+        assert!(first.path.is_dir() && second.path.is_dir());
+    }
 }
