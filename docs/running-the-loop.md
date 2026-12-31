@@ -168,6 +168,15 @@ Both accept a top-level `--config <path>` before the subcommand if your
 halley --config path/to/halley.config.json ci --only <slug>
 ```
 
+Each run makes a temporary directory of its own, readable by you alone, for the
+shim's `sitecustomize.py` and, after a replay, the calls served, prompts and
+responses included. It is removed when the run ends, whether it passed or
+failed. `--keep-temp` keeps it, for debugging, and prints where it is. A run
+that is killed, or stopped with Ctrl-C, leaves it in the system's temporary
+directory, named `halley-shim-<pid>-<token>`. So does a process your agent
+started that is still running when the run ends and serves a call afterwards:
+it makes the directory again for that call.
+
 ---
 
 ## Recording fixtures (`halley record`)
