@@ -586,6 +586,291 @@ def test_a_writer_that_waits_leaves_the_copy_the_first_is_making(tmp_path, secon
     assert not making.exists()
 
 
+@pytest.mark.parametrize("mask", [0o000, 0o777])
+def test_a_writer_gets_a_private_directory_to_work_in_that_is_gone_after(tmp_path, umask, mask):
+    umask(mask)
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        with writer.scratch() as scratch:
+            assert scratch.parent == tmp_path / ROOT and scratch.name.startswith(".tmp-")
+            assert _mode(scratch) == 0o700
+            (scratch / "inner").mkdir()
+            os.chmod(scratch / "inner", 0o700)
+            (scratch / "inner" / "file").write_bytes(b"work")
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+
+
+def test_the_directory_a_writer_worked_in_is_gone_after_a_failure_too(tmp_path):
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        with pytest.raises(RuntimeError, match="the work failed"):
+            with writer.scratch() as scratch:
+                (scratch / "file").write_bytes(b"work")
+                raise RuntimeError("the work failed")
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+
+
+def test_the_directory_a_killed_writer_worked_in_is_removed_by_the_next(tmp_path):
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        sha256 = writer.put_blob(io.BytesIO(MEMORY))
+    left = tmp_path / ROOT / ".tmp-left"
+    (left / "inner").mkdir(parents=True)
+    # A file in it can be another name of a file the cassette keeps. That file stays.
+    os.link(Cassette(tmp_path, ROOT).blob(sha256), left / "inner" / "linked")
+    with Cassette(tmp_path, ROOT).writing():
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+    assert Cassette(tmp_path, ROOT).blob(MEMORY_SHA256).read_bytes() == MEMORY
+
+
+@pytest.mark.parametrize("mode", [0o000, 0o300, 0o500, 0o600])
+def test_a_directory_a_killed_writer_left_that_its_owner_cannot_use_is_removed_by_the_next(tmp_path, mode):
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        sha256 = writer.put_blob(io.BytesIO(MEMORY))
+    left = tmp_path / ROOT / ".tmp-left"
+    (left / "inner" / "deeper").mkdir(parents=True)
+    os.link(Cassette(tmp_path, ROOT).blob(sha256), left / "inner" / "linked")
+    # A link in it to a directory outside is removed, and what it leads to stays.
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file").write_bytes(b"not the cassette's")
+    os.chmod(outside, 0o755)
+    (left / "inner" / "out").symlink_to(outside)
+    for directory in (left / "inner" / "deeper", left / "inner", left):
+        os.chmod(directory, mode)
+    with Cassette(tmp_path, ROOT).writing():
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+    assert (outside / "file").read_bytes() == b"not the cassette's"
+    assert _mode(outside) == 0o755
+    assert Cassette(tmp_path, ROOT).blob(MEMORY_SHA256).read_bytes() == MEMORY
+    assert _mode(Cassette(tmp_path, ROOT).blob(MEMORY_SHA256)) == 0o600
+
+
+def test_removing_a_directory_that_its_owner_cannot_use_sets_no_mode_outside_it(tmp_path, monkeypatch):
+    with Cassette(tmp_path, ROOT).writing():
+        pass
+    left = tmp_path / ROOT / ".tmp-left"
+    (left / "inner").mkdir(parents=True)
+    os.chmod(left / "inner", 0o000)
+    os.chmod(left, 0o000)
+    chmod = os.chmod
+    given = []
+
+    def noting(path, *arguments, **more):
+        given.append(str(path))
+        return chmod(path, *arguments, **more)
+
+    monkeypatch.setattr(os, "chmod", noting)
+    with Cassette(tmp_path, ROOT).writing():
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+    monkeypatch.setattr(os, "chmod", chmod)
+    assert sorted(set(given)) == [str(left), str(left / "inner")]
+
+
+@pytest.mark.parametrize("mode", [0o000, 0o300, 0o500, 0o600])
+def test_a_directory_in_the_writer_s_own_that_its_owner_cannot_use_is_removed_with_it(tmp_path, mode):
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        with writer.scratch() as scratch:
+            (scratch / "inner" / "deeper").mkdir(parents=True)
+            (scratch / "inner" / "file").write_bytes(b"work")
+            (scratch / "inner" / "deeper" / "file").write_bytes(b"work")
+            os.chmod(scratch / "inner" / "deeper", mode)
+            os.chmod(scratch / "inner", mode)
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+
+
+def test_a_link_put_where_the_writer_s_own_directory_was_is_removed_and_not_followed(tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file").write_bytes(b"not the cassette's")
+    os.chmod(outside, 0o755)
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        with writer.scratch() as scratch:
+            scratch.rmdir()
+            scratch.symlink_to(outside)
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+    assert (outside / "file").read_bytes() == b"not the cassette's"
+    assert _mode(outside) == 0o755
+
+
+@pytest.mark.parametrize("there", ["a link to a directory", "a link to nothing", "a fifo", "a file"])
+def test_what_stands_where_the_directory_was_is_removed_and_neither_followed_nor_opened(tmp_path, there):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file").write_bytes(b"not the cassette's")
+    os.chmod(outside, 0o755)
+    was = tmp_path / "was-a-directory"
+    if there == "a link to a directory":
+        was.symlink_to(outside)
+    elif there == "a link to nothing":
+        was.symlink_to(tmp_path / "nothing")
+    elif there == "a fifo":
+        # Opened to be read, a fifo that nothing writes to is waited on for ever.
+        os.mkfifo(was)
+    else:
+        was.write_bytes(b"work")
+    cassette._remove_tree(was)
+    assert not os.path.lexists(was)
+    assert (outside / "file").read_bytes() == b"not the cassette's"
+    assert _mode(outside) == 0o755
+
+
+def test_a_directory_that_cannot_be_removed_is_tried_once_more_and_then_the_writer_says_why(tmp_path, monkeypatch):
+    with Cassette(tmp_path, ROOT).writing():
+        pass
+    left = tmp_path / ROOT / ".tmp-left"
+    (left / "stuck").mkdir(parents=True)
+    rmdir = os.rmdir
+    tries = []
+
+    def cannot(path, *arguments, **more):
+        if os.path.basename(path) != "stuck":
+            return rmdir(path, *arguments, **more)
+        tries.append(path)
+        raise PermissionError(1, "the directory cannot be removed", str(path))
+
+    # `shutil.rmtree` calls `os.rmdir`, so the name is replaced in `os` itself.
+    monkeypatch.setattr(os, "rmdir", cannot)
+    with pytest.raises(PermissionError, match="the directory cannot be removed"):
+        with Cassette(tmp_path, ROOT).writing():
+            pass
+    monkeypatch.setattr(os, "rmdir", rmdir)
+    assert len(tries) == 2
+    with Cassette(tmp_path, ROOT).writing():
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+
+
+def test_a_file_that_cannot_be_removed_is_tried_once_more_and_then_the_writer_says_why(tmp_path, monkeypatch):
+    with Cassette(tmp_path, ROOT).writing():
+        pass
+    left = tmp_path / ROOT / ".tmp-left"
+    left.mkdir()
+    (left / "stuck").write_bytes(b"work")
+    unlink = os.unlink
+    tries = []
+
+    def cannot(path, *arguments, **more):
+        if os.path.basename(path) != "stuck":
+            return unlink(path, *arguments, **more)
+        tries.append(path)
+        raise PermissionError(1, "the file cannot be removed", str(path))
+
+    # `shutil.rmtree` calls `os.unlink`, so the name is replaced in `os` itself.
+    monkeypatch.setattr(os, "unlink", cannot)
+    with pytest.raises(PermissionError, match="the file cannot be removed"):
+        with Cassette(tmp_path, ROOT).writing():
+            pass
+    monkeypatch.setattr(os, "unlink", unlink)
+    # `rmtree` names the file in its directory; the one more try names it by its path.
+    assert tries.count(str(left / "stuck")) == 1
+    with Cassette(tmp_path, ROOT).writing():
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+
+
+def _calls_nested() -> int:
+    """How many calls deep the caller is."""
+    frame, depth = sys._getframe(1), 0
+    while frame is not None:
+        frame, depth = frame.f_back, depth + 1
+    return depth
+
+
+@pytest.fixture
+def few_calls_may_nest():
+    """Let Python nest 60 calls more than the test is in, so a tree need not be deep to be too deep."""
+    limit = sys.getrecursionlimit()
+
+    def lower():
+        sys.setrecursionlimit(_calls_nested() + 60)
+
+    yield lower
+    sys.setrecursionlimit(limit)
+
+
+def _a_tree_100_directories_deep(top):
+    path = str(top)
+    for _ in range(100):
+        path = os.path.join(path, "d")
+        os.mkdir(path)
+    Path(path, "file").write_bytes(b"work")
+
+
+# From Python 3.12.4 `shutil.rmtree` goes through a tree with no call for each level of it.
+RMTREE_NESTS_CALLS = sys.version_info < (3, 12, 4)
+
+
+@pytest.mark.skipif(RMTREE_NESTS_CALLS, reason="before Python 3.12.4 shutil.rmtree calls itself for each level")
+def test_a_tree_deeper_than_calls_may_nest_is_removed(tmp_path, few_calls_may_nest):
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        few_calls_may_nest()
+        with writer.scratch() as scratch:
+            _a_tree_100_directories_deep(scratch)
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+    left = tmp_path / ROOT / ".tmp-left"
+    left.mkdir()
+    _a_tree_100_directories_deep(left)
+    with Cassette(tmp_path, ROOT).writing():
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+
+
+@pytest.mark.skipif(not RMTREE_NESTS_CALLS, reason="from Python 3.12.4 shutil.rmtree has no call for each level")
+def test_where_rmtree_cannot_go_as_deep_as_the_tree_the_work_stands_and_the_next_writer_says_why(
+    tmp_path, few_calls_may_nest
+):
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        few_calls_may_nest()
+        with writer.scratch() as scratch:
+            _a_tree_100_directories_deep(scratch)
+            done = "the work was done"
+        assert done == "the work was done" and scratch.is_dir()
+    with pytest.raises(CassetteError, match="more calls, one inside another, than Python lets nest") as raised:
+        with Cassette(tmp_path, ROOT).writing():
+            pass
+    assert str(scratch) in str(raised.value)
+
+
+def test_an_interrupt_while_the_directory_is_removed_is_not_kept_back(tmp_path, monkeypatch):
+    def interrupted(directory):
+        raise KeyboardInterrupt
+
+    remove = cassette._remove_tree
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        monkeypatch.setattr(cassette, "_remove_tree", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            with writer.scratch():
+                pass
+        monkeypatch.setattr(cassette, "_remove_tree", remove)
+
+
+@pytest.mark.parametrize("error", [OSError("the directory cannot be removed"), RuntimeError("the removal failed")])
+def test_a_directory_that_cannot_be_removed_does_not_change_what_the_work_did_or_raised(tmp_path, monkeypatch, error):
+    def cannot(directory):
+        raise error
+
+    remove = cassette._remove_tree
+    with Cassette(tmp_path, ROOT).writing() as writer:
+        monkeypatch.setattr(cassette, "_remove_tree", cannot)
+        with writer.scratch() as scratch:
+            done = "the work was done"
+        assert done == "the work was done" and scratch.is_dir()
+        with pytest.raises(RuntimeError, match="the work failed"):
+            with writer.scratch():
+                raise RuntimeError("the work failed")
+        monkeypatch.setattr(cassette, "_remove_tree", remove)
+    # The next writer removes what was left.
+    with Cassette(tmp_path, ROOT).writing():
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+
+
+def test_a_link_a_killed_writer_left_is_removed_and_not_followed(tmp_path):
+    with Cassette(tmp_path, ROOT).writing():
+        pass
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "file").write_bytes(b"not the cassette's")
+    (tmp_path / ROOT / ".tmp-left").symlink_to(outside)
+    with Cassette(tmp_path, ROOT).writing():
+        assert _entries(tmp_path / ROOT) == [".lock", "blobs", "raw"]
+    assert (outside / "file").read_bytes() == b"not the cassette's"
+
+
 # ── A file of the harness that only grows ─────────────────────────────────
 
 FORK = "5e1d0c9b-7a6f-4e3d-8c2b-1a0f9e8d7c6b"
@@ -893,3 +1178,124 @@ def test_the_pause_is_a_wait(monkeypatch):
     monkeypatch.setattr(cassette, "sleep", waits.append)
     cassette._pause()
     assert waits == [0.25]
+
+
+# ── What a cassette holds ─────────────────────────────────────────────────
+
+
+def _beside(log):
+    """A file the harness writes anew, beside its log."""
+    settings = log.with_name("settings.json")
+    settings.write_bytes(SETTINGS_1)
+    return settings
+
+
+def test_a_cassette_that_holds_nothing_lists_nothing(tmp_path):
+    held = Cassette(tmp_path / "sessions", ROOT)
+    assert (held.sessions(), held.growing_names(ROOT), held.rewritten_names(ROOT)) == ([], [], [])
+    _make(tmp_path / "sessions")
+    assert (held.sessions(), held.growing_names(ROOT), held.rewritten_names(ROOT)) == ([], [], [])
+
+
+def test_the_sessions_a_cassette_holds_files_of_are_listed_in_the_order_of_their_ids(tmp_path, log):
+    _keep(tmp_path, _beside(log), session_id=FORK)
+    _add(tmp_path, log)
+    assert Cassette(tmp_path / "sessions", ROOT).sessions() == [ROOT, FORK]
+    # A directory gives its entries in an order of its own. With eight sessions, that order
+    # is the order of the ids once in 40,320 times.
+    more = ["c3", "a1", "f6", "b2", "e5", "d4"]
+    for session_id in more:
+        _add(tmp_path, log, session_id=session_id)
+    assert Cassette(tmp_path / "sessions", ROOT).sessions() == sorted([ROOT, FORK] + more)
+
+
+def test_what_is_under_raw_and_is_not_a_session_s_directory_is_not_listed(tmp_path, log):
+    _add(tmp_path, log)
+    raw = tmp_path / "sessions" / ROOT / "raw"
+    (raw / "notes").write_bytes(b"")
+    (raw / ".hidden").mkdir()
+    (raw / "linked").symlink_to(raw / ROOT)
+    assert Cassette(tmp_path / "sessions", ROOT).sessions() == [ROOT]
+
+
+def test_the_files_of_a_session_are_listed_by_kind_under_the_names_they_were_added_by(tmp_path, log):
+    settings = _beside(log)
+    for name in ("log.jsonl", "runs/2/log.jsonl", "runs/1/log.jsonl", ".hidden"):
+        _add(tmp_path, log, name=name)
+    for name in ("state/settings.json", "settings.json"):
+        _keep(tmp_path, settings, name=name)
+    _add(tmp_path, log, name="other.jsonl", session_id=FORK)
+    held = Cassette(tmp_path / "sessions", ROOT)
+    assert held.growing_names(ROOT) == [".hidden", "log.jsonl", "runs/1/log.jsonl", "runs/2/log.jsonl"]
+    assert held.rewritten_names(ROOT) == ["settings.json", "state/settings.json"]
+    assert (held.growing_names(FORK), held.rewritten_names(FORK)) == (["other.jsonl"], [])
+    for name in held.growing_names(ROOT):
+        assert held.growing(ROOT, name).read_bytes() == TURN_1
+    for name in held.rewritten_names(ROOT):
+        assert [path.read_bytes() for path in held.versions(ROOT, name)] == [SETTINGS_1]
+
+
+def test_a_rewritten_file_is_listed_once_however_many_versions_it_has(tmp_path, settings):
+    _keep(tmp_path, settings)
+    settings.write_bytes(SETTINGS_2)
+    _keep(tmp_path, settings)
+    assert Cassette(tmp_path / "sessions", ROOT).rewritten_names(ROOT) == ["settings.json"]
+
+
+def test_a_rewritten_file_with_no_version_is_not_listed(tmp_path, settings):
+    _keep(tmp_path, settings)
+    held = Cassette(tmp_path / "sessions", ROOT)
+    top = held.rewritten(ROOT, "settings.json").parent
+    (top / "empty.json").mkdir()
+    (top / "stray.json").mkdir()
+    (top / "stray.json" / "notes").write_bytes(b"")
+    (top / f"000001-{SHA_1}").write_bytes(SETTINGS_1)
+    assert held.rewritten_names(ROOT) == ["settings.json"]
+
+
+def test_a_link_among_a_session_s_files_is_not_listed_and_not_followed(tmp_path, log):
+    _add(tmp_path, log)
+    _keep(tmp_path, _beside(log))
+    held = Cassette(tmp_path / "sessions", ROOT)
+    outside = tmp_path / "outside"
+    (outside / "inner").mkdir(parents=True)
+    (outside / "file").write_bytes(b"not the session's")
+    (outside / "inner" / f"000001-{SHA_1}").write_bytes(SETTINGS_1)
+    grows, rewritten = held.growing(ROOT, "log.jsonl").parent, held.rewritten(ROOT, "settings.json").parent
+    (grows / "linked.jsonl").symlink_to(outside / "file")
+    (grows / "linked").symlink_to(outside)
+    (rewritten / "linked").symlink_to(outside)
+    (rewritten / "settings.json" / f"000002-{SHA_2}").symlink_to(outside / "file")
+    assert held.growing_names(ROOT) == ["log.jsonl"]
+    assert held.rewritten_names(ROOT) == ["settings.json"]
+
+
+@pytest.mark.parametrize("linked", ["grows", "rewritten", "the session's directory"])
+def test_a_link_where_a_directory_of_a_session_s_files_would_be_lists_nothing(tmp_path, log, linked):
+    _add(tmp_path, log)
+    _keep(tmp_path, _beside(log))
+    held = Cassette(tmp_path / "sessions", ROOT)
+    session = held.growing(ROOT, "log.jsonl").parent.parent
+    # Outside the cassette: a directory laid out as a session's is, with files of its own.
+    outside = tmp_path / "outside"
+    (outside / "grows").mkdir(parents=True)
+    (outside / "grows" / "theirs.jsonl").write_bytes(b"not the session's")
+    (outside / "rewritten" / "theirs.json").mkdir(parents=True)
+    (outside / "rewritten" / "theirs.json" / f"000001-{SHA_1}").write_bytes(SETTINGS_1)
+    if linked == "the session's directory":
+        (session.parent / FORK).symlink_to(outside)
+        assert (held.growing_names(FORK), held.rewritten_names(FORK)) == ([], [])
+    else:
+        (session / linked).rename(session / "moved")
+        (session / linked).symlink_to(outside / linked)
+        listed = {"grows": held.growing_names, "rewritten": held.rewritten_names}[linked]
+        assert listed(ROOT) == []
+    assert (outside / "grows" / "theirs.jsonl").stat().st_nlink == 1
+
+
+def test_a_session_id_that_is_not_plain_is_refused_for_a_listing_too(tmp_path):
+    held = Cassette(tmp_path / "sessions", ROOT)
+    with pytest.raises(CassetteError):
+        held.growing_names("../" + ROOT)
+    with pytest.raises(CassetteError):
+        held.rewritten_names("../" + ROOT)

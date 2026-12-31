@@ -1,8 +1,9 @@
 # Session cassettes
 
-> **Design.** No command on this page is built yet. The cassette's directory is, in
-> `sdk-py/halley_sdk/session/cassette.py`. The page says what will be built, in what order,
-> and what it will not do.
+> **Design.** No command on this page is built yet. Two pieces of `record` are, in
+> `sdk-py/halley_sdk/session/`: the cassette's directory (`cassette.py`), and deriving the
+> events file and the view from it (`stage.py`, `derive.py`). The page says what will be
+> built, in what order, and what it will not do.
 
 ## Goal
 
@@ -52,7 +53,9 @@ Four rules:
   plugin's adapter, with Halley's entries placed in it: as extension records, and for a fork
   as a trajectory event that names its parent. The view is made from the events. Neither
   holds anything that is not in what is kept, so when the mapping improves, both are made
-  again. `record` derives them each time it has added something.
+  again. `record` derives them each time it has added something. The events file holds
+  the root session's events first, then each other session's, in the order of the
+  session ids.
 - **An event is named the same way every time.** An event that comes from a line of a log
   names that line, by file, line number and digest. One that comes from a file the harness
   rewrites names the file and the version, by its number and its digest: a file changed back
@@ -72,6 +75,13 @@ that is no longer there, the new events file is not put in place, the last one s
 command names those entries. What is kept is not touched, so nothing is lost and `record`
 goes on adding to it. The way on is a correction: a new entry that names the event the old
 one now belongs to. The check reads corrections.
+
+Both files are made before either is put in place. If the adapter fails, or what it wrote
+is not ATIF events, or `atif` cannot make the view from them, neither is replaced and the
+command says why. Then the events file is put in place, and the view straight after it. A
+run stopped between the two, by a kill or by an error, leaves the new events beside the
+last view until a later run derives. What the adapter or `atif` reports without failing
+does not stop the files from being made; the command passes it on.
 
 These are git's techniques: content addressing, parent pointers and named references.
 
@@ -161,7 +171,26 @@ a separate Python package that Halley finds once it is installed. A plugin gives
   rewrites.
 - **An adapter** that turns the harness's files into ATIF events. It is an adapter for the `atif`
   package, so it also works with that package on its own. The `atif` package ships adapters for
-  other harnesses, among them Claude Code, Codex CLI and Cursor.
+  other harnesses, among them Claude Code, Codex CLI and Cursor. Halley calls it once for each
+  session of a cassette, through `import_path`, the call by which an `atif` adapter reads a
+  path. The adapters `atif` ships do not have that call, so a plugin for one of their
+  harnesses adds it. The adapter is given four things:
+  - a directory that holds the session's files as the harness keeps them, each under the
+    name it has in its session, and a file the harness rewrites as its newest version. The
+    files are the cassette's own under other names, so the adapter reads them and does not
+    write to them. Halley compares each file's size, modification time and mode before and
+    after the call, and stops if one differs;
+  - a file to write the session's events to. It has to open with the line that says it
+    holds ATIF events and then hold one JSON object on each line, not compressed. That is
+    less than `atif` reads, because the sessions' events are joined into one file;
+  - the session's id, in `options.session_id`;
+  - which version of each rewritten file it was given, in
+    `options.adapter_options["halley.versions"]`: by the file's name, the version's `number`
+    and its `sha256`. An event made from such a file names the version with them. Its id
+    stays what it was at the version before, so an entry that names it still finds it.
+
+  In one events file a trajectory's id is its own, so the trajectories of a session have
+  ids that no other session of the cassette uses. Halley stops if two sessions share one.
 - **The memory:** which files to snapshot, when the harness reads them, and what memory the
   session held at an event.
 - **A launcher** that fixes the id of a new session and starts it from a fork point.
@@ -234,6 +263,8 @@ one of them; each plugin says what its harness's log holds. A cassette does not 
   `record` before `fork` has written its entry, and the fork would get a cassette of its own.
 - **A file that only grows, cut or rewritten by its harness.** `record` adds nothing to its
   copy of such a file. How to bring in what the harness wrote in its place is open.
+- **The earlier versions of a file the harness rewrites.** The adapter is given the newest.
+  The versions before it stay in `raw/`, and nothing is derived from them yet.
 - **Removing one thing from a cassette and keeping the rest,** such as a credential. What is
   kept is only added to, so the whole cassette has to go, forks included.
 
@@ -288,7 +319,8 @@ One pull request each, stacked. The Kiro CLI plugin is built beside them, in its
 
 1. This page.
 2. `record`: the cassette directory, blobs, the view, and how a plugin is found. It is a stack
-   of pull requests of its own, and the cassette directory is the first.
+   of pull requests of its own. The cassette directory is the first, and deriving the events
+   file and the view is the second.
 3. `play`.
 4. `savepoint`, and file snapshots at a savepoint and at each `record`.
 5. `fork`.

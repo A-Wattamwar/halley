@@ -38,12 +38,15 @@ import fcntl
 import hashlib
 import os
 import re
+import shutil
+import stat
 import subprocess
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from time import sleep
-from typing import BinaryIO, Iterator, List, Optional, Tuple
+from typing import Any, BinaryIO, Callable, Iterator, List, Optional, Set, Tuple
 
 # One path component that is not hidden and cannot be taken for an option.
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
@@ -183,6 +186,80 @@ def _sha256_of(file: Path) -> str:
     return digest.hexdigest()
 
 
+def _plain_files(top: Path) -> Iterator[Path]:
+    """Each plain file under `top`, at any depth. A link is passed over, and so is what it leads to.
+
+    That holds for `top` too, and for the directory it is in: if either is a link, there is no file.
+    """
+    if top.is_symlink() or top.parent.is_symlink():
+        return
+    for directory, _, names in os.walk(top):
+        for name in names:
+            path = Path(directory, name)
+            if path.is_file() and not path.is_symlink():
+                yield path
+
+
+def _remove_tree(directory: Path) -> None:
+    """Remove a directory of a writer's own, and all that is in it.
+
+    `shutil.rmtree` goes through it. A link in it is removed and not followed. A file in it
+    can be another name of a file the cassette keeps; that file stays. If a link, or
+    anything else that is not a directory, stands where `directory` was, that is removed
+    and is neither followed nor opened.
+
+    A directory that its owner cannot read or write, however it came to be so, stops
+    `rmtree`, at the directory or at something in it. The path it stopped at is tried once
+    more, after the directory that path is in, and the path itself if it is a directory,
+    have been given mode 700. Each is named by its path, after a look that it is a
+    directory and not a link. Nothing above `directory` is given a mode. From Python 3.12.4
+    `rmtree` reports a failure of that one more try on a file as a failure of the file's
+    directory, which is then gone through once more, and the error that comes out names
+    that directory.
+
+    What mode 700 does not cure is not removed, and its error comes out. Nor are two trees.
+    `rmtree` keeps a directory open for each level it is in, so one is a tree deeper than
+    the process may have files open: `OSError`. The other is a tree that takes more calls,
+    one inside another, than Python lets nest: `CassetteError`.
+    Before Python 3.12.4 `rmtree` calls itself for each level. On any Python the one more
+    try of a directory is a call inside the last, so a few hundred directories that their
+    owner cannot use, each in the one before, are too many.
+    """
+    top = str(directory)
+    tried: Set[str] = set()
+
+    def once_more(function: Callable[..., Any], path: str, error: Any) -> None:
+        # Up to Python 3.11 `error` is what `sys.exc_info()` gives; from 3.12 it is the error.
+        error = error[1] if isinstance(error, tuple) else error
+        if path in tried:
+            raise error
+        tried.add(path)
+        for name in ([path] if path == top else [os.path.dirname(path), path]):
+            if stat.S_ISDIR(os.lstat(name).st_mode):
+                os.chmod(name, 0o700)
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            remove(path)
+        else:
+            os.unlink(path)
+
+    def remove(path: str) -> None:
+        if sys.version_info >= (3, 12):
+            shutil.rmtree(path, onexc=once_more)
+        else:
+            shutil.rmtree(path, onerror=once_more)
+
+    try:
+        if stat.S_ISDIR(os.lstat(top).st_mode):
+            remove(top)
+        else:
+            os.unlink(top)
+    except RecursionError as error:
+        raise CassetteError(
+            f"{top} could not be removed: it took more calls, one inside another, than Python lets nest. "
+            "Remove it by hand."
+        ) from error
+
+
 def _pause() -> None:
     """Wait between two readings of a file, for a harness that is writing it to get on."""
     sleep(_PAUSE)
@@ -290,6 +367,29 @@ class Cassette:
         ]
         return [path for _, path in sorted((int(match.group(1)), path) for match, path in numbered if match)]
 
+    def sessions(self) -> List[str]:
+        """The ids of the sessions the cassette holds files of, in the order of the ids."""
+        raw = self.directory / "raw"
+        if not raw.is_dir():
+            return []
+        return sorted(
+            path.name for path in raw.iterdir() if _ID.fullmatch(path.name) and path.is_dir() and not path.is_symlink()
+        )
+
+    def growing_names(self, session_id: str) -> List[str]:
+        """The names of a session's files that only grow, each as `growing` takes it, in order."""
+        top = self.directory / "raw" / _session_id(session_id) / "grows"
+        return sorted(str(PurePosixPath(*path.relative_to(top).parts)) for path in _plain_files(top))
+
+    def rewritten_names(self, session_id: str) -> List[str]:
+        """The names of a session's files that the harness rewrites, each as `versions` takes it, in order.
+
+        A file is listed once it has a version.
+        """
+        top = self.directory / "raw" / _session_id(session_id) / "rewritten"
+        named = {path.parent for path in _plain_files(top) if _VERSION.fullmatch(path.name) and path.parent != top}
+        return sorted(str(PurePosixPath(*directory.relative_to(top).parts)) for directory in named)
+
     @contextlib.contextmanager
     def writing(self) -> Iterator["Writer"]:
         """Make the cassette's directories if they are missing, and give the means to add to it.
@@ -309,10 +409,13 @@ class Cassette:
         try:
             os.fchmod(held, 0o600)
             fcntl.flock(held, fcntl.LOCK_EX)
-            # A writer that was killed leaves the copy it was making. No other writer is at
-            # work now, so a copy that is here belongs to none.
+            # A writer that was killed leaves the copy it was making, or the directory it was
+            # working in. No other writer is at work now, so what is here belongs to none.
             for left in self.directory.glob(".tmp-*"):
-                left.unlink()
+                if left.is_dir() and not left.is_symlink():
+                    _remove_tree(left)
+                else:
+                    left.unlink()
             yield Writer(self)
         finally:
             os.close(held)
@@ -337,6 +440,26 @@ class Writer:
                     raise
         finally:
             os.unlink(held)
+
+    @contextlib.contextmanager
+    def scratch(self) -> Iterator[Path]:
+        """A directory of the writer's own to work in, with mode 700, removed when the block ends.
+
+        It is in the cassette's directory, so a file made in it is on the cassette's file
+        system: it can be given a name in the cassette whole, by a rename or a link. Its name
+        begins with `.tmp-`. If the writer is killed, the next writer removes it. The same
+        holds if it cannot be removed when the block ends, whatever the error: the block's
+        own outcome stands, and the next writer removes the directory or says why it cannot.
+        """
+        directory = Path(tempfile.mkdtemp(dir=self.cassette.directory, prefix=".tmp-"))
+        try:
+            # mkdtemp takes the umask's bits away from the mode; this puts them back.
+            os.chmod(directory, 0o700)
+            yield directory
+        finally:
+            # A failure here must not take the place of what the block did or raised.
+            with contextlib.suppress(Exception):
+                _remove_tree(directory)
 
     def put_blob(self, source: BinaryIO) -> str:
         """Store the rest of `source` by its content, and return its SHA-256.
