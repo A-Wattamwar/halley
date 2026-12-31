@@ -367,6 +367,19 @@ def test_a_cassette_that_the_repository_the_environment_names_ignores_is_made(tm
     assert (tree / "sessions" / ROOT).is_dir()
 
 
+def test_a_work_tree_whose_path_is_not_utf_8_is_refused_as_any_other(tmp_path, monkeypatch):
+    other = _repository(tmp_path / "other")
+    tree = Path(os.fsdecode(os.fsencode(tmp_path / "tree-") + b"\xe9"))
+    try:
+        tree.mkdir()
+    except OSError:
+        pytest.skip("this file system takes no name that is not UTF-8")
+    _stand_in(monkeypatch, tree, GIT_DIR=other / ".git")
+    with pytest.raises(InsideWorkTree, match="git does not ignore it"):
+        _make(tree / "sessions")
+    assert list(tree.iterdir()) == []
+
+
 def test_a_cassette_outside_the_work_tree_the_environment_names_is_made(tmp_path, monkeypatch):
     other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
     _stand_in(monkeypatch, tree, GIT_DIR=other / ".git", GIT_WORK_TREE=tree)
@@ -448,6 +461,16 @@ def test_a_cassette_is_refused_when_git_cannot_answer(tmp_path):
     (broken / ".git").write_text("gitdir: /nowhere/at/all\n")
     with pytest.raises(InsideWorkTree, match="could not say"):
         _make(broken / "sessions")
+
+
+def test_a_cassette_is_refused_when_what_git_says_is_not_utf_8(tmp_path, monkeypatch):
+    # Git quotes the value of a variable it cannot read, and this value is a byte that is not UTF-8.
+    repo = _repository(tmp_path / "repo")
+    (repo / ".gitignore").write_text("sessions/\n")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", os.fsdecode(b"\xff"))
+    with pytest.raises(InsideWorkTree, match="could not say"):
+        _make(repo / "sessions")
+    assert not (repo / "sessions").exists()
 
 
 # ── One writer at a time ──────────────────────────────────────────────────

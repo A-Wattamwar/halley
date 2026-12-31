@@ -265,7 +265,7 @@ def _pause() -> None:
     sleep(_PAUSE)
 
 
-def _git(*arguments: str, directory: Optional[Path] = None) -> Optional["subprocess.CompletedProcess[str]"]:
+def _git(*arguments: str, directory: Optional[Path] = None) -> Optional["subprocess.CompletedProcess[bytes]"]:
     """Run git, and give None when it cannot be run.
 
     With a `directory`, git runs there and without the variables that begin with `GIT_`: one
@@ -274,6 +274,9 @@ def _git(*arguments: str, directory: Optional[Path] = None) -> Optional["subproc
     from outside any repository, as `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_COUNT` do, and git
     has to read that as the caller's own git reads it. With no `directory`, git runs where
     the process stands, with the environment as it is.
+
+    What git prints is given as bytes. It can be a path, or quote the value of a variable,
+    and neither has to be UTF-8.
     """
     if directory is None:
         command, environment = ["git", *arguments], None
@@ -285,7 +288,7 @@ def _git(*arguments: str, directory: Optional[Path] = None) -> Optional["subproc
             if not name.startswith("GIT_") or name.startswith("GIT_CONFIG_")
         }
     try:
-        return subprocess.run(command, env=environment, capture_output=True, text=True, check=False)
+        return subprocess.run(command, env=environment, capture_output=True, check=False)
     except OSError:
         return None
 
@@ -318,7 +321,7 @@ def refuse_work_tree(directory: Path) -> None:
     if "GIT_DIR" in os.environ or "GIT_WORK_TREE" in os.environ:
         top = _git("rev-parse", "--show-toplevel")
         if top is not None and top.returncode == 0:
-            tree = Path(top.stdout.rstrip("\n")).resolve()
+            tree = Path(os.fsdecode(top.stdout).rstrip("\n")).resolve()
             if tree == directory or tree in directory.parents:
                 _refuse_unless_ignored(directory, asked_in=None)
 
@@ -335,7 +338,8 @@ def _refuse_unless_ignored(directory: Path, asked_in: Optional[Path]) -> None:
     elif ignored.returncode == 1:
         why = "git does not ignore it"
     else:
-        why = f"git could not say whether it is ignored ({ignored.stderr.strip() or f'exit {ignored.returncode}'})"
+        said = ignored.stderr.decode("utf-8", "replace").strip()
+        why = f"git could not say whether it is ignored ({said or f'exit {ignored.returncode}'})"
     raise InsideWorkTree(
         f"{directory} is inside a git work tree, and {why}. A recording holds everything typed or "
         "read in the session. Name a directory outside the work tree with HALLEY_SESSIONS_DIR, or "
