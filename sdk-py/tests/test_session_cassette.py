@@ -268,6 +268,33 @@ def test_a_configuration_file_the_environment_tells_git_to_pass_over_is_not_read
     assert not (repo / "sessions").exists()
 
 
+def _a_system_file_alone_ignores_everything_for_the_callers_git(tmp_path, home, monkeypatch):
+    """The caller's git passes over `~/.gitconfig`, and reads a system file the environment names.
+
+    Each of the two files ignores every path.
+    """
+    _a_configuration_that_ignores_everything(tmp_path, home / ".gitconfig")
+    _a_configuration_that_ignores_everything(tmp_path, tmp_path / "system")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(tmp_path / "system"))
+
+
+def test_git_reads_the_system_configuration_file_the_environment_names(tmp_path, home, monkeypatch):
+    repo = _repository(tmp_path / "repo")
+    _a_system_file_alone_ignores_everything_for_the_callers_git(tmp_path, home, monkeypatch)
+    _make(repo / "sessions")
+    assert (repo / "sessions" / ROOT).is_dir()
+
+
+def test_a_system_configuration_file_the_environment_tells_git_to_pass_over_is_not_read(tmp_path, home, monkeypatch):
+    repo = _repository(tmp_path / "repo")
+    _a_system_file_alone_ignores_everything_for_the_callers_git(tmp_path, home, monkeypatch)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    with pytest.raises(InsideWorkTree, match="git does not ignore it"):
+        _make(repo / "sessions")
+    assert not (repo / "sessions").exists()
+
+
 @pytest.mark.parametrize("by", ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"])
 def test_git_reads_the_configuration_the_environment_gives_as_a_command_line_would(tmp_path, monkeypatch, by):
     repo = _repository(tmp_path / "repo")
