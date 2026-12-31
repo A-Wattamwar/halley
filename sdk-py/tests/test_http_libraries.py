@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
-from halley_sdk import _http, recorder, replayer
+from halley_sdk import _http, _run_files, recorder, replayer
 from halley_sdk.canonical import canonical_hash
 
 URL = "https://api.openai.com/v1/chat/completions"
@@ -121,12 +121,17 @@ def replay(tmp_path, monkeypatch):
 
 
 @pytest.fixture
-def record():
+def record(tmp_path, monkeypatch):
+    # The recording this process starts goes under the test's own directory.
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    monkeypatch.setattr("tempfile.tempdir", None)
+    monkeypatch.delenv(recorder.CALLS_VAR, raising=False)
     with patch("atexit.register"):
         recorder.patch()
     yield
     recorder.unpatch()
     recorder._observations.clear()
+    _run_files._forget_memberships()
 
 
 def _recorded() -> list:
