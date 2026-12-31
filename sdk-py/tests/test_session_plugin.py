@@ -1,4 +1,4 @@
-"""How the plugin for a harness is found, and its adapter asked for.
+"""How the plugin for a harness is found, and what is checked of what it gives.
 
 A plugin is installed for a test as a package is: a directory on `sys.path` with a
 `.dist-info` that holds the entry point, and a module beside it. Nothing of
@@ -9,19 +9,32 @@ import os
 import subprocess
 import sys
 import textwrap
-from types import SimpleNamespace
+from pathlib import Path, PurePosixPath
+from types import MappingProxyType, SimpleNamespace
 
 import pytest
 
 from halley_sdk.session import plugin
-from halley_sdk.session.plugin import PluginError
+from halley_sdk.session.plugin import NoSession, PluginError, SessionFiles
+
+SESSION = "0b7f6a52-1c3e-4d8a-9f60-2e5d7c8b9a10"
 
 PLUGIN = """
+    from types import SimpleNamespace
+
     class Adapter:
         def import_path(self, source, destination, *, options=None):
             return None
 
     class Plugin:
+        def session_files(self, session_id):
+            if session_id != "0b7f6a52-1c3e-4d8a-9f60-2e5d7c8b9a10":
+                return None
+            return SimpleNamespace(
+                growing={"log.jsonl": "/store/log.jsonl", "runs/./1.jsonl": "/store/runs/1.jsonl"},
+                rewritten={"settings.json": "/store/settings.json"},
+            )
+
         def adapter(self):
             return Adapter()
 
@@ -64,12 +77,19 @@ def install(tmp_path, monkeypatch):
         sys.modules.pop(module, None)
 
 
-def _plugin(adapter=None):
+def _plugin(session_files=None, adapter=None):
     """A `Plugin` around an object with the methods given."""
     made = SimpleNamespace()
+    if session_files is not None:
+        made.session_files = session_files
     if adapter is not None:
         made.adapter = adapter
     return plugin.Plugin("harness-a", made)
+
+
+def _gives(growing=None, rewritten=None):
+    """A plugin whose every session has the files given."""
+    return _plugin(session_files=lambda session_id: SimpleNamespace(growing=growing or {}, rewritten=rewritten or {}))
 
 
 class _Raises:
@@ -88,13 +108,17 @@ def test_the_plugin_of_a_harness_is_found_by_its_entry_point(install):
     found = plugin.find("harness-a")
 
     assert found.harness == "harness-a"
+    assert found.session_files(SESSION) == SessionFiles(
+        growing={"log.jsonl": Path("/store/log.jsonl"), "runs/1.jsonl": Path("/store/runs/1.jsonl")},
+        rewritten={"settings.json": Path("/store/settings.json")},
+    )
     assert callable(found.adapter().import_path)
 
 
 def test_an_entry_point_may_name_a_function_that_gives_the_plugin(install):
     install("pkg-b", {"harness-b": "plugin_mod_b:make"}, {"plugin_mod_b": PLUGIN})
 
-    assert callable(plugin.find("harness-b").adapter().import_path)
+    assert set(plugin.find("harness-b").session_files(SESSION).rewritten) == {"settings.json"}
 
 
 def test_the_harnesses_that_have_a_plugin_are_listed_once_each_in_order(install):
@@ -235,12 +259,13 @@ def test_an_entry_point_that_names_something_not_callable_is_refused(install):
 
 
 def test_none_of_this_imports_atif(install):
-    """Another Python finds a plugin, and asks it for its adapter, and has not loaded `atif`."""
+    """Another Python finds a plugin, and asks it for its files and its adapter, and has not loaded `atif`."""
     site = install("pkg-s", {"harness-s": "plugin_mod_s:Plugin"}, {"plugin_mod_s": PLUGIN})
     script = (
         "import sys\n"
         "from halley_sdk.session import plugin\n"
         "found = plugin.find('harness-s')\n"
+        "assert len(found.session_files('0b7f6a52-1c3e-4d8a-9f60-2e5d7c8b9a10').growing) == 2\n"
         "found.adapter()\n"
         "assert 'harness-s' in plugin.installed()\n"
         "sys.exit(3 if 'atif' in sys.modules else 0)\n"
@@ -312,3 +337,139 @@ def test_an_adapter_that_fails_as_it_is_looked_at_is_refused():
 def test_a_plugin_that_fails_as_it_is_asked_for_a_method_is_refused():
     with pytest.raises(PluginError, match="could not be asked for `adapter`: RuntimeError\\('no adapter here'\\)"):
         plugin.Plugin("harness-a", _Raises()).adapter()
+
+
+# --- the files of a session
+
+
+def test_a_plugin_without_session_files_is_refused():
+    with pytest.raises(PluginError, match="has no `session_files`") as refused:
+        _plugin().session_files(SESSION)
+
+    assert "could not" not in str(refused.value)
+
+
+def test_a_session_the_harness_does_not_have_is_told_apart_from_a_failure(install):
+    install("pkg-l", {"harness-l": "plugin_mod_l:Plugin"}, {"plugin_mod_l": PLUGIN})
+
+    with pytest.raises(NoSession, match="harness-l has no session 'other': its plugin's `session_files` gave None") as refused:
+        plugin.find("harness-l").session_files("other")
+
+    assert isinstance(refused.value, PluginError)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        KeyError("sessions_dir"),
+        IndexError("list index out of range"),
+        LookupError("gone"),
+        NoSession("the plugin's own"),
+        PluginError("the plugin's own"),
+    ],
+)
+def test_an_exception_of_a_plugin_is_a_failure_and_not_a_missing_session(error):
+    def session_files(session_id):
+        raise error
+
+    with pytest.raises(PluginError) as refused:
+        _plugin(session_files=session_files).session_files(SESSION)
+
+    assert not isinstance(refused.value, NoSession)
+    assert f"could not say which files session '{SESSION}' has: {error!r}" in str(refused.value)
+
+
+def test_what_a_plugin_raises_that_is_no_exception_goes_through_session_files():
+    def session_files(session_id):
+        raise SystemExit(4)
+
+    with pytest.raises(SystemExit):
+        _plugin(session_files=session_files).session_files(SESSION)
+
+
+def _a_property_that_raises():
+    class Files:
+        rewritten = {}
+
+        @property
+        def growing(self):
+            raise RuntimeError("the store is gone")
+
+    return Files()
+
+
+def _a_mapping_that_cannot_be_listed():
+    class Listing(dict):
+        def items(self):
+            raise OSError("cannot list")
+
+    return SimpleNamespace(growing=Listing(a="/store/a"), rewritten={})
+
+
+def _a_path_that_raises():
+    class Where(os.PathLike):
+        def __fspath__(self):
+            raise RuntimeError("no path")
+
+    return SimpleNamespace(growing={"a": Where()}, rewritten={})
+
+
+def _a_path_that_is_a_number():
+    class Where(os.PathLike):
+        def __fspath__(self):
+            return 7
+
+    return SimpleNamespace(growing={}, rewritten={"a": Where()})
+
+
+@pytest.mark.parametrize(
+    "answer", [_a_property_that_raises, _a_mapping_that_cannot_be_listed, _a_path_that_raises, _a_path_that_is_a_number]
+)
+def test_an_answer_that_fails_as_it_is_read_is_a_failure_of_the_plugin(answer):
+    with pytest.raises(PluginError, match="could not say which files session"):
+        _plugin(session_files=lambda session_id: answer()).session_files(SESSION)
+
+
+def test_files_given_as_halleys_own_object_are_checked_like_any_other():
+    given = SessionFiles(growing={"runs/./1.jsonl": "/store/1.jsonl"}, rewritten={"settings.json": Path("/store/s")})
+
+    assert _plugin(session_files=lambda session_id: given).session_files(SESSION) == SessionFiles(
+        growing={"runs/1.jsonl": Path("/store/1.jsonl")}, rewritten={"settings.json": Path("/store/s")}
+    )
+
+
+def test_a_mapping_that_is_not_a_dict_is_taken():
+    files = _gives(growing=MappingProxyType({"log.jsonl": "/store/log.jsonl"}), rewritten=MappingProxyType({}))
+
+    assert files.session_files(SESSION).growing == {"log.jsonl": Path("/store/log.jsonl")}
+
+
+@pytest.mark.parametrize(
+    "given",
+    [
+        {"growing": {}, "rewritten": {}},
+        {},
+        SimpleNamespace(growing={}),
+        SimpleNamespace(rewritten={}),
+        SimpleNamespace(growing=SimpleNamespace(items=lambda: []), rewritten={}),
+    ],
+)
+def test_what_does_not_hold_both_kinds_of_files_is_refused(given):
+    with pytest.raises(PluginError, match="has no mapping") as refused:
+        _plugin(session_files=lambda session_id: given).session_files(SESSION)
+
+    assert "could not" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "name", ["/etc/passwd", "../log.jsonl", "runs/../../log.jsonl", "", ".", 7, "a\0b", PurePosixPath("log.jsonl")]
+)
+def test_a_name_the_cassette_cannot_keep_a_file_under_is_refused(name):
+    with pytest.raises(PluginError, match="gave a file of a session a name"):
+        _gives(growing={name: "/store/log.jsonl"}).session_files(SESSION)
+
+
+@pytest.mark.parametrize("path", ["log.jsonl", "./log.jsonl", b"/store/log.jsonl", "/store/log\0.jsonl", None, 7])
+def test_a_file_that_is_not_at_an_absolute_path_is_refused(path):
+    with pytest.raises(PluginError, match="which cannot be the absolute path of a file"):
+        _gives(rewritten={"settings.json": path}).session_files(SESSION)

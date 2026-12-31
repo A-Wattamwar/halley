@@ -9,27 +9,57 @@ an entry point in the group `halley.session_plugins`, named for the harness:
 
 The harness's name is matched as it is written: `Some-Harness` is not `some-harness`. The
 entry point names a class, or a function, that is called with no arguments and gives the
-plugin. A plugin has one method here; the session commands that come later ask for more.
+plugin. A plugin has two methods here; the session commands that come later ask for more.
 
+    session_files(session_id)   the files the harness keeps for the session, as they are now.
+                                It gives an object with two attributes, `growing` and
+                                `rewritten`, each a mapping: for each file, by the name it
+                                has in its session, the absolute path it is at. `growing`
+                                has the files that only grow, as a log does, and
+                                `rewritten` the files the harness rewrites. `SessionFiles`
+                                is such an object. A name is a `str`: a relative path
+                                with `/` between its parts and no `..`, such as
+                                `runs/1.jsonl`. If the harness has no such session, it
+                                gives `None`.
     adapter()                   an `atif` adapter that turns the session's files into ATIF
                                 events. It has `import_path(source, destination, *,
                                 options)`, the call by which an `atif` adapter reads a path.
 
-A plugin needs nothing of Halley's to give this, so it does not have to import Halley.
-An `Exception` a plugin raises as it is loaded or as it is asked comes out as a
-`PluginError`. What is not one, such as `SystemExit`, goes through.
+A plugin needs nothing of Halley's to give these, so it does not have to import Halley.
+An `Exception` a plugin raises as it is loaded, as it is asked, or as its answer is read comes
+out as a `PluginError`. What is not one, such as `SystemExit`, goes through.
+
+The files a plugin gives are checked here, where they come in. A name has to be such a
+relative path, and a path absolute.
 
 No harness is known here. Stdlib only.
 """
 
+import os
+from dataclasses import dataclass
 from importlib import metadata
-from typing import Any, Dict, List, Tuple
+from pathlib import Path, PurePosixPath
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+
+from .cassette import CassetteError, _file_name
 
 GROUP = "halley.session_plugins"
 
 
 class PluginError(Exception):
     """The plugin for a harness cannot be found, or cannot be used."""
+
+
+class NoSession(PluginError):
+    """The harness has no session of the id asked for."""
+
+
+@dataclass(frozen=True)
+class SessionFiles:
+    """The files a harness keeps for one session: where each is now, by the name it has in the session."""
+
+    growing: Mapping[str, Path]
+    rewritten: Mapping[str, Path]
 
 
 def _entry_points() -> List[Tuple[str, str, str]]:
@@ -118,3 +148,60 @@ class Plugin:
                 "an `atif` adapter reads a path"
             )
         return adapter
+
+    def session_files(self, session_id: str) -> SessionFiles:
+        """The files the harness keeps for a session, as they are now.
+
+        Raises `NoSession` if the plugin gives `None`, which says the harness has no such
+        session. Raises `PluginError` if the plugin fails, or if what it gives cannot be
+        used: see the top of this file.
+        """
+        method = self._method("session_files")
+        try:
+            given = method(session_id)
+            read = None if given is None else {kind: _read(given, kind) for kind in ("growing", "rewritten")}
+        except Exception as error:
+            raise PluginError(
+                f"the plugin for {self.harness!r} could not say which files session {session_id!r} has: {error!r}"
+            ) from error
+        if read is None:
+            raise NoSession(
+                f"{self.harness} has no session {session_id!r}: its plugin's `session_files` gave None"
+            )
+        kinds = {kind: self._files(pairs, kind) for kind, pairs in read.items()}
+        return SessionFiles(
+            growing={str(name): path for name, path in kinds["growing"].items()},
+            rewritten={str(name): path for name, path in kinds["rewritten"].items()},
+        )
+
+    def _files(self, pairs: Optional[List[Tuple[Any, Any]]], kind: str) -> Dict[PurePosixPath, Path]:
+        """One kind of the files a plugin gave: each path, by the name the cassette will keep it under."""
+        if pairs is None:
+            raise PluginError(
+                f"what the plugin for {self.harness!r} gave as a session's files has no mapping `{kind}`"
+            )
+        checked: Dict[PurePosixPath, Path] = {}
+        for name, where in pairs:
+            try:
+                kept = _file_name(name)
+            except CassetteError as error:
+                raise PluginError(f"the plugin for {self.harness!r} gave a file of a session a name: {error}") from error
+            if not isinstance(where, str) or not os.path.isabs(where) or "\0" in where:
+                raise PluginError(
+                    f"the plugin for {self.harness!r} says the file {name!r} of a session is at {where!r}, "
+                    "which cannot be the absolute path of a file"
+                )
+            checked[kept] = Path(where)
+        return checked
+
+
+def _read(given: Any, kind: str) -> Optional[List[Tuple[Any, Any]]]:
+    """One kind of the files as a plugin gave them: each name and where it is said to be.
+
+    None if what was given has no such mapping. A path-like object is given as what it stands for.
+    What reading the plugin's answer raises is the caller's to turn into a `PluginError`.
+    """
+    files = getattr(given, kind, None)
+    if not isinstance(files, Mapping):
+        return None
+    return [(name, os.fspath(where) if isinstance(where, os.PathLike) else where) for name, where in files.items()]
