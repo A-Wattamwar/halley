@@ -44,11 +44,16 @@ impl Project {
     }
 
     fn halley(&self, args: &[&str]) -> Output {
+        self.halley_in(&self.tmp, args)
+    }
+
+    /// Run the binary with `TMPDIR` set to `tmp`.
+    fn halley_in(&self, tmp: &Path, args: &[&str]) -> Output {
         let sdk_py = Path::new(env!("CARGO_MANIFEST_DIR")).join("../sdk-py");
         Command::new(env!("CARGO_BIN_EXE_halley"))
             .args(args)
             .current_dir(&self.root)
-            .env("TMPDIR", &self.tmp)
+            .env("TMPDIR", tmp)
             .env("HALLEY_SDK_PY_PATH", sdk_py)
             .env_remove("PYTHONPATH")
             .output()
@@ -205,4 +210,14 @@ fn the_directory_is_the_runs_own_and_its_owners_alone() {
             .mode();
         assert_eq!(mode & 0o777, 0o700, "{name}");
     }
+}
+
+#[test]
+fn a_temporary_directory_that_is_not_there_yet_is_made() {
+    let project = Project::new("tmp-missing", 0);
+    let missing = project.root.join("not-made-yet");
+    let done = project.halley_in(&missing, &["ci", "--junit", "results.xml"]);
+    assert!(done.status.success(), "{}", stderr(&done));
+    assert!(stderr(&done).contains("ALL PASSED"), "{}", stderr(&done));
+    assert_eq!(std::fs::read_dir(&missing).unwrap().count(), 0);
 }

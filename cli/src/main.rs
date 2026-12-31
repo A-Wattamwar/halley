@@ -127,6 +127,10 @@ impl TempDir {
         use std::os::unix::fs::DirBuilderExt;
 
         let base = std::env::temp_dir();
+        // A `TMPDIR` that is not there yet is made, as it was when the run's directory was
+        // made with `create_dir_all`.
+        std::fs::create_dir_all(&base)
+            .with_context(|| format!("creating the temporary directory {}", base.display()))?;
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         builder.mode(0o700);
