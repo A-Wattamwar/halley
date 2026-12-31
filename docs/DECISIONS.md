@@ -1610,5 +1610,7 @@ dependency.
 
 **Tradeoff:** a run that is killed, or interrupted with Ctrl-C, leaves its directory, now
 readable by its owner alone. A directory that cannot be removed, such as one the agent made
-unreadable inside, stays, and the CLI says so on the standard error. A recording's own directory
+unreadable inside, stays, and the CLI says so on the standard error. A process the agent started
+that is still running when the run ends, and serves a call afterwards, makes the directory again
+for that call, with the umask's mode, and nothing removes it. A recording's own directory
 of calls (D61) is made by the shim, outside this one, and is not covered here.

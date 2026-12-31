@@ -173,7 +173,9 @@ shim's `sitecustomize.py` and, after a replay, the calls served, prompts and
 responses included. It is removed when the run ends, whether it passed or
 failed. `--keep-temp` keeps it, for debugging, and prints where it is. A run
 that is killed, or stopped with Ctrl-C, leaves it in the system's temporary
-directory, named `halley-shim-<pid>-<token>`.
+directory, named `halley-shim-<pid>-<token>`. So does a process your agent
+started that is still running when the run ends and serves a call afterwards:
+it makes the directory again for that call.
 
 ---
 
