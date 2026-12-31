@@ -1624,15 +1624,16 @@ seen: a JSON POST to a URL without the word was sent in pure mode and not record
 an upload was sent whatever the URL said (#5).
 
 The provider's base URLs are now read in `halley_sdk/_providers.py`, from `OPENAI_BASE_URL`,
-`AZURE_OPENAI_ENDPOINT`, and the URLs in `HALLEY_PROVIDER_BASE_URLS`, which the CLI sets from
-`shim.base_urls` in `halley.config.json`. They are read again whenever the text of the three
-variables changes, so a base the agent sets after the shim has loaded, as `load_dotenv()` does,
-counts. `api.openai.com` and the hosts under `openai.azure.com` stay, by host. A base is read
-with httpx's own `URL` where httpx or httpx2 is installed, so that it comes out as the request
-does: a host that is not ASCII in its IDNA form, a path with its escapes, `..` resolved. A
-request is under a base when its scheme, host and port are the base's and its path is the base's
-or below it. Under one, a JSON POST is matched, and anything else is a miss in pure mode and is
-reported as not recorded in record mode.
+`AZURE_OPENAI_ENDPOINT` with `/openai` under it, where openai's `AzureOpenAI` sends (the
+endpoint's host may serve other APIs), and the URLs in `HALLEY_PROVIDER_BASE_URLS`, which the
+CLI sets from `shim.base_urls` in `halley.config.json`. They are read again whenever the text of
+the three variables changes, so a base the agent sets after the shim has loaded, as
+`load_dotenv()` does, counts. `api.openai.com` and the hosts under `openai.azure.com` stay, by
+host. A base is read with httpx's own `URL` where httpx or httpx2 is installed, so that it comes
+out as the request does: a host that is not ASCII in its IDNA form, a path with its escapes,
+`..` resolved. A request is under a base when its scheme, host and port are the base's and its
+path is the base's or below it. Under one, a JSON POST is matched, and anything else is a miss
+in pure mode and is reported as not recorded in record mode.
 
 In pure mode a name lookup is refused for a configured base's host and port only when the base
 has no path. A lookup does not say which path it is for, and a base under `/v1` shares its host

@@ -78,11 +78,27 @@ def test_a_host_that_is_not_ascii_is_compared_as_httpx_sends_it():
     assert providers.resolves("xn--mnich-kva.example", "443")
 
 
-def test_a_named_service_port_is_the_port_it_names():
+def test_a_named_service_port_is_the_port_it_names(monkeypatch):
+    # What a name stands for differs between systems (`http-alt` is 591 on macOS, 8080 on Debian),
+    # so the services database is replaced.
+    services = {"halley-test": 591}
+
+    def getservbyname(name, protocol):
+        if name not in services:
+            raise OSError("service not found")
+        return services[name]
+
+    monkeypatch.setattr(socket, "getservbyname", getservbyname)
     providers = _providers.load({"OPENAI_BASE_URL": "http://localhost:591"})
-    assert socket.getservbyname("http-alt", "tcp") == 591
-    assert providers.resolves("localhost", "http-alt")
+    assert providers.resolves("localhost", "halley-test")
+    assert providers.resolves("localhost", "HALLEY-TEST")
     assert not providers.resolves("localhost", "no-such-service-name")
+
+
+@pytest.mark.parametrize("port", ["8080\x00", "9" * 5000])
+def test_a_port_the_system_would_refuse_is_not_the_providers(port):
+    providers = _providers.load({"OPENAI_BASE_URL": "http://localhost:8080"})
+    assert not providers.resolves("localhost", port)
 
 
 def test_a_base_with_no_path_takes_the_whole_host():
@@ -99,7 +115,15 @@ def test_every_variable_is_read_and_white_space_separates_urls():
     })
     assert len(providers.bases) == 4
     assert providers.unreadable == ()
+
+
+def test_an_azure_endpoint_is_a_base_under_openai_as_the_client_sends():
+    providers = _providers.load({"AZURE_OPENAI_ENDPOINT": "https://my-resource.services.ai.azure.com/"})
     assert providers.takes("https://my-resource.services.ai.azure.com/openai/models?api-version=1")
+    assert providers.takes("https://my-resource.services.ai.azure.com/openai/deployments/d/chat/completions")
+    # The endpoint's host may serve other APIs.
+    assert not providers.takes("https://my-resource.services.ai.azure.com/language/:analyze-text")
+    assert not providers.resolves("my-resource.services.ai.azure.com", 443)
 
 
 @pytest.mark.parametrize("given, sent", [
@@ -127,6 +151,12 @@ def test_a_base_that_cannot_be_read_is_reported_and_left_out(url, capsys):
     assert f"provider base URL {url!r} is not an http or https URL" in capsys.readouterr().out
 
 
+def test_an_unreadable_base_that_is_not_ascii_is_still_reported(capsys, monkeypatch):
+    providers = _providers.load({"HALLEY_PROVIDER_BASE_URLS": "münich:8080/v1"})
+    _providers.report(providers)
+    assert "is not an http or https URL" in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("url", [" http://a.example/v1", "http://a.example/\nv1", "http://a.example/v1\t"])
 def test_an_openai_base_url_the_sdk_could_not_send_to_is_reported_and_left_out(url):
     providers = _providers.load({"OPENAI_BASE_URL": url})
@@ -141,7 +171,6 @@ def test_an_openai_base_url_the_sdk_could_not_send_to_is_reported_and_left_out(u
     ("localhost", 8081, False),
     ("localhost", None, False),
     ("localhost", "http", False),
-    ("localhost", "http-alt", False),
     ("localhost", "\u00b2", False),  # a digit that is not decimal
     ("other.example.invalid", 8080, False),
     ("llm.example.invalid", "HTTPS", True),

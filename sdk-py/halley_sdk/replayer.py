@@ -445,7 +445,8 @@ def _guarded_getaddrinfo(host: Any, *args, **kwargs) -> Any:
 
     In pure mode a patched client never sends to the provider: it answers from the cassette or
     the run ends as a miss. A lookup of the provider's host therefore comes from an HTTP library
-    the shim does not patch. A configured base URL's host is refused for its port only.
+    the shim does not patch. A configured base with no path has its host refused for its
+    port only.
     """
     if _provider.get().resolves(host, args[0] if args else kwargs.get("port")):
         name = host.decode("ascii", "replace") if isinstance(host, bytes) else host

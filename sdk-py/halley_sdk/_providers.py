@@ -4,8 +4,9 @@ A request goes to the provider when its URL is under one of these:
 
 - `api.openai.com`, and any host under `openai.azure.com`: by host alone, whatever the scheme,
   port or path.
-- `OPENAI_BASE_URL`, which the OpenAI SDK reads, and `AZURE_OPENAI_ENDPOINT`, which its Azure
-  client reads, if they are set.
+- `OPENAI_BASE_URL`, which the OpenAI SDK reads, if it is set.
+- `AZURE_OPENAI_ENDPOINT`, which its Azure client reads, if it is set: the base is
+  `<endpoint>/openai`, the path the client sends under. The endpoint's host may serve other APIs.
 - each URL in `HALLEY_PROVIDER_BASE_URLS`, separated by white space. The CLI sets it from
   `shim.base_urls` in `halley.config.json`.
 
@@ -135,11 +136,11 @@ def _port_number(port: Any) -> int | None:
         return port
     if not isinstance(port, str):
         return None
-    if port.isdecimal() and port.isascii():
-        return int(port)
     try:
+        if port.isdecimal() and port.isascii():
+            return int(port)
         return socket.getservbyname(port.lower(), "tcp")
-    except OSError:
+    except (OSError, ValueError):  # no such service; a NUL; too many digits for int()
         return None
 
 
@@ -183,8 +184,11 @@ def _given(environ: Any) -> tuple[str, ...]:
 
 
 def _from(given: tuple[str, ...]) -> Providers:
-    *singles, many = given
-    urls = [url for url in singles if url] + many.split()
+    openai_base, azure_endpoint, many = given
+    urls = [openai_base] if openai_base else []
+    if azure_endpoint:
+        urls.append(azure_endpoint.rstrip("/") + "/openai")  # as openai's AzureOpenAI builds it
+    urls += many.split()
     bases, unreadable = [], []
     for url in urls:
         base = parse_base(url)
@@ -226,7 +230,7 @@ def say(message: str) -> None:
     closed must not stop the shim from loading, or fail the agent's own call."""
     try:
         print(message, flush=True)
-    except (OSError, ValueError):
+    except Exception:  # a closed stream, one without flush, one whose write raises
         pass
 
 
@@ -234,6 +238,6 @@ def report(providers: Providers) -> None:
     """Say which configured base URLs could not be read."""
     for url in providers.unreadable:
         say(
-            f"[halley-shim] provider base URL {url!r} is not an http or https URL with a host: "
+            f"[halley-shim] provider base URL {url!a} is not an http or https URL with a host: "
             f"requests to it are not recorded or replayed"
         )

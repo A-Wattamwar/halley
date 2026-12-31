@@ -177,6 +177,16 @@ mod tests {
     }
 
     #[test]
+    fn an_upper_case_scheme_is_a_url() {
+        let json = r#"{"agent": {"command": ["python"]}, "shim": {"provider": "openai", "base_urls": ["HTTPS://GW.example/v1"]}}"#;
+        let cfg: HalleyConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cfg.shim.base_urls_env().unwrap().as_deref(),
+            Some("HTTPS://GW.example/v1")
+        );
+    }
+
+    #[test]
     fn a_base_url_that_is_not_one_url_is_refused() {
         for bad in [
             r#""""#,
@@ -186,6 +196,9 @@ mod tests {
             r#""http://""#,
             r#""https:///v1""#,
             r#""http://a.example/\u001fv1""#,
+            r#""http://?x""#,
+            r#""http://#x""#,
+            r#""http://:80/v1""#,
         ] {
             let json = format!(
                 r#"{{"agent": {{"command": ["python"]}}, "shim": {{"provider": "openai", "base_urls": [{bad}]}}}}"#

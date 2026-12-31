@@ -353,9 +353,10 @@ httpx2. A cassette holds JSON POSTs only.
 
 The provider is reached at `api.openai.com`, at a host under
 `openai.azure.com`, or under a base URL that is configured:
-`OPENAI_BASE_URL` and `AZURE_OPENAI_ENDPOINT`, which the OpenAI SDK reads too,
-and the URLs in `shim.base_urls` in `halley.config.json`, which the CLI passes
-on as `HALLEY_PROVIDER_BASE_URLS`. A request is under a base URL when its
+`OPENAI_BASE_URL`, which the OpenAI SDK reads too; `/openai` under
+`AZURE_OPENAI_ENDPOINT`, where its Azure client sends; and the URLs in
+`shim.base_urls` in `halley.config.json`, which the CLI passes on as
+`HALLEY_PROVIDER_BASE_URLS`. A request is under a base URL when its
 scheme, host and port are the base's and its path is the base's path or below
 it. A base on `localhost:8080/v1` takes in nothing on another port, and nothing
 outside `/v1`. A base is read as httpx reads the URL it sends to, so a host or a
