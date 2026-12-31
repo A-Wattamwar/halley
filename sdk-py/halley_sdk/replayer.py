@@ -34,7 +34,7 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
-from halley_sdk import _http, _run_files
+from halley_sdk import _http, _providers, _run_files
 from halley_sdk.canonical import canonical_hash
 from halley_sdk.schema_inference import compute_span_cost
 
@@ -143,12 +143,13 @@ _ending: SystemExit | None = None
 _irreversible_tools: set[str] = set()
 
 
-def _is_openai_post(request: Any) -> bool:
-    url = str(request.url)
-    return (
-        "api.openai.com" in url
-        or "openai" in url.lower()
-    ) and request.method == "POST"
+# The provider's base URLs, read when the shim loads (see `_providers`).
+_provider: _providers.Providers = _providers.load({})
+
+
+def _to_provider(request: Any) -> bool:
+    """Whether a request goes to the provider: its URL is under one of the provider's base URLs."""
+    return _provider.takes(request.url)
 
 
 def _parse_request_body(request: Any) -> dict | None:
@@ -156,17 +157,8 @@ def _parse_request_body(request: Any) -> dict | None:
 
 
 def _is_provider_host(host: Any) -> bool:
-    """True for the hosts that serve the provider's API.
-
-    Narrower than `_is_openai_post`, which keys on the URL: other hosts carry "openai" in
-    their name without being the API, such as the one tiktoken downloads its encodings from.
-    """
-    if isinstance(host, bytes):
-        host = host.decode("ascii", "replace")
-    if not isinstance(host, str):
-        return False
-    host = host.lower().rstrip(".")
-    return host == "api.openai.com" or host.endswith(".openai.azure.com")
+    """True for the hosts that serve OpenAI's own API, and Azure's."""
+    return _providers.is_provider_host(host)
 
 
 def _end_run(status: int, message: str) -> None:
@@ -325,14 +317,17 @@ def _before_send(request: Any) -> tuple[Any, dict | None]:
     nothing. Otherwise send the request; when `live` is not None it is a hybrid miss,
     and `_after_live` records the provider's answer. A pure miss exits here.
 
-    Only a JSON POST can be answered from a cassette. In pure mode any other request to a
-    provider host is a miss too: a GET, a multipart upload.
+    Only a JSON POST can be answered from a cassette. In pure mode any other request to the
+    provider is a miss too: a GET, a multipart upload.
     """
     global _call_index
 
-    request_body = _parse_request_body(request) if _is_openai_post(request) else None
+    to_provider = _to_provider(request)
+    if not to_provider and not _providers.guessed(request.method, request.url):
+        return None, None
+    request_body = _parse_request_body(request) if request.method == "POST" else None
     if request_body is None:
-        if _mode == "pure" and _is_provider_host(request.url.host):
+        if _mode == "pure" and to_provider:
             _fail_pure(f"{request.method} {request.url} is not a JSON POST, and only those are recorded")
         return None, None
 
@@ -446,13 +441,13 @@ def _after_live(live: dict, live_response: Any) -> None:
 # ── Name resolution guard (pure mode) ─────────────────────────────────────
 
 def _guarded_getaddrinfo(host: Any, *args, **kwargs) -> Any:
-    """Refuse to resolve a provider host.
+    """Refuse to resolve the provider's host.
 
-    In pure mode a patched client never sends to a provider host: it answers from the
-    cassette or the run ends as a miss. A lookup of that host therefore comes from an HTTP
-    library the shim does not patch.
+    In pure mode a patched client never sends to the provider: it answers from the cassette or
+    the run ends as a miss. A lookup of the provider's host therefore comes from an HTTP library
+    the shim does not patch. A configured base URL's host is refused for its port only.
     """
-    if _is_provider_host(host):
+    if _provider.resolves(host, args[0] if args else kwargs.get("port")):
         name = host.decode("ascii", "replace") if isinstance(host, bytes) else host
         _blocked.append(name)
         raise socket.gaierror(
@@ -469,11 +464,13 @@ def patch(cassette_path: str, mode: str = "pure") -> None:
     """Activate REPLAY mode (pure or hybrid) with the given cassette."""
     global _originals, _cassette, _mode, _call_index, _patched
     global _served, _live_calls, _miss_errors, _written, _irreversible_tools
-    global _original_getaddrinfo, _blocked
+    global _original_getaddrinfo, _blocked, _provider
 
     if _patched:
         return
 
+    _provider = _providers.load()
+    _providers.report(_provider)
     _cassette = Cassette(cassette_path)
     _mode = mode
     _originals = _http.patch_send(_replay_send, _replay_send_async)
