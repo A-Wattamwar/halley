@@ -473,3 +473,51 @@ def test_a_name_the_cassette_cannot_keep_a_file_under_is_refused(name):
 def test_a_file_that_is_not_at_an_absolute_path_is_refused(path):
     with pytest.raises(PluginError, match="which cannot be the absolute path of a file"):
         _gives(rewritten={"settings.json": path}).session_files(SESSION)
+
+
+def test_one_name_as_both_kinds_is_refused():
+    with pytest.raises(PluginError, match="'state.json' of a session both as"):
+        _gives(growing={"state.json": "/store/a"}, rewritten={"state.json": "/store/a"}).session_files(SESSION)
+
+
+def test_one_name_as_both_kinds_is_refused_wherever_it_comes_among_the_names():
+    with pytest.raises(PluginError, match="'x' of a session both as"):
+        _gives(growing={"a": "/store/a", "x": "/store/x"}, rewritten={"b": "/store/b", "x": "/store/x"}).session_files(
+            SESSION
+        )
+
+
+def test_one_name_as_both_kinds_is_refused_however_it_is_written():
+    with pytest.raises(PluginError, match="'runs/1.jsonl' of a session both as"):
+        _gives(growing={"runs/./1.jsonl": "/store/a"}, rewritten={"runs//1.jsonl": "/store/a"}).session_files(SESSION)
+
+
+@pytest.mark.parametrize("kind", ["growing", "rewritten"])
+def test_one_name_given_twice_in_a_kind_is_refused(kind):
+    twice = {"runs/1.jsonl": "/store/a", "runs/./1.jsonl": "/store/b"}
+
+    with pytest.raises(PluginError, match="gave the file 'runs/1.jsonl' of a session twice"):
+        _gives(**{kind: twice}).session_files(SESSION)
+
+
+@pytest.mark.parametrize(
+    "growing, rewritten",
+    [
+        ({"runs": "/store/a", "runs/1.jsonl": "/store/b"}, {}),
+        ({}, {"runs": "/store/a", "runs/sub/1.json": "/store/b"}),
+        ({"runs": "/store/a"}, {"runs/1.json": "/store/b"}),
+        ({"runs/1.jsonl": "/store/b"}, {"runs": "/store/a"}),
+    ],
+)
+def test_a_file_named_where_the_directory_of_another_would_be_is_refused(growing, rewritten):
+    with pytest.raises(PluginError, match="the files 'runs' and 'runs/.*1.jsonl?', and the first is where"):
+        _gives(growing=growing, rewritten=rewritten).session_files(SESSION)
+
+
+def test_names_that_only_begin_alike_are_not_taken_for_a_clash():
+    files = _gives(growing={"runs": "/store/a", "runs.jsonl": "/store/b"}, rewritten={"runs-1/x": "/store/c"})
+
+    assert files.session_files(SESSION) == SessionFiles(
+        growing={"runs": Path("/store/a"), "runs.jsonl": Path("/store/b")},
+        rewritten={"runs-1/x": Path("/store/c")},
+    )

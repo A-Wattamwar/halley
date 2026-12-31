@@ -30,7 +30,9 @@ An `Exception` a plugin raises as it is loaded, as it is asked, or as its answer
 out as a `PluginError`. What is not one, such as `SystemExit`, goes through.
 
 The files a plugin gives are checked here, where they come in. A name has to be such a
-relative path, and a path absolute.
+relative path, and a path absolute. And a session's files are laid out for the adapter in
+one directory, each under its own name, so no two of them may have one name, and none may
+have a name that another has as a directory above it. That holds across the two kinds.
 
 No harness is known here. Stdlib only.
 """
@@ -169,6 +171,7 @@ class Plugin:
                 f"{self.harness} has no session {session_id!r}: its plugin's `session_files` gave None"
             )
         kinds = {kind: self._files(pairs, kind) for kind, pairs in read.items()}
+        self._refuse_clashes(kinds)
         return SessionFiles(
             growing={str(name): path for name, path in kinds["growing"].items()},
             rewritten={str(name): path for name, path in kinds["rewritten"].items()},
@@ -191,8 +194,27 @@ class Plugin:
                     f"the plugin for {self.harness!r} says the file {name!r} of a session is at {where!r}, "
                     "which cannot be the absolute path of a file"
                 )
+            if kept in checked:
+                raise PluginError(f"the plugin for {self.harness!r} gave the file {str(kept)!r} of a session twice")
             checked[kept] = Path(where)
         return checked
+
+    def _refuse_clashes(self, kinds: Mapping[str, Mapping[PurePosixPath, Path]]) -> None:
+        """Raise unless the files of both kinds can be laid out in one directory, each under its name."""
+        both = sorted(set(kinds["growing"]) & set(kinds["rewritten"]))
+        if both:
+            raise PluginError(
+                f"the plugin for {self.harness!r} gave the file {str(both[0])!r} of a session both as one "
+                "that only grows and as one the harness rewrites"
+            )
+        names = set(kinds["growing"]) | set(kinds["rewritten"])
+        for name in sorted(names):
+            above = sorted(parent for parent in name.parents if parent in names)
+            if above:
+                raise PluginError(
+                    f"the plugin for {self.harness!r} gave a session the files {str(above[0])!r} and "
+                    f"{str(name)!r}, and the first is where the directory of the second would be"
+                )
 
 
 def _read(given: Any, kind: str) -> Optional[List[Tuple[Any, Any]]]:
