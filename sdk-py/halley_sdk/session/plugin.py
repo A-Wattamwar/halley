@@ -9,10 +9,15 @@ an entry point in the group `halley.session_plugins`, named for the harness:
 
 The harness's name is matched as it is written: `Some-Harness` is not `some-harness`. The
 entry point names a class, or a function, that is called with no arguments and gives the
-plugin.
+plugin. A plugin has one method here; the session commands that come later ask for more.
 
-A plugin does not have to import Halley. An `Exception` it raises as it is loaded comes out
-as a `PluginError`. What is not one, such as `SystemExit`, goes through.
+    adapter()                   an `atif` adapter that turns the session's files into ATIF
+                                events. It has `import_path(source, destination, *,
+                                options)`, the call by which an `atif` adapter reads a path.
+
+A plugin needs nothing of Halley's to give this, so it does not have to import Halley.
+An `Exception` a plugin raises as it is loaded or as it is asked comes out as a
+`PluginError`. What is not one, such as `SystemExit`, goes through.
 
 No harness is known here. Stdlib only.
 """
@@ -84,8 +89,32 @@ def find(harness: str) -> "Plugin":
 
 
 class Plugin:
-    """The plugin for one harness. `find` makes one."""
+    """The plugin for one harness. `find` makes one; what the plugin gives is checked as it is asked for."""
 
     def __init__(self, harness: str, made: Any):
         self.harness = harness
         self._made = made
+
+    def _method(self, name: str) -> Any:
+        try:
+            method = getattr(self._made, name, None)
+        except Exception as error:
+            raise PluginError(f"the plugin for {self.harness!r} could not be asked for `{name}`: {error!r}") from error
+        if not callable(method):
+            raise PluginError(f"the plugin for {self.harness!r} has no `{name}`, which Halley asks of a plugin")
+        return method
+
+    def adapter(self) -> Any:
+        """The `atif` adapter that turns the harness's files into ATIF events."""
+        method = self._method("adapter")
+        try:
+            adapter = method()
+            reads_a_path = callable(getattr(adapter, "import_path", None))
+        except Exception as error:
+            raise PluginError(f"the plugin for {self.harness!r} could not give its adapter: {error!r}") from error
+        if not reads_a_path:
+            raise PluginError(
+                f"the adapter of the plugin for {self.harness!r} has no `import_path`, the call by which "
+                "an `atif` adapter reads a path"
+            )
+        return adapter

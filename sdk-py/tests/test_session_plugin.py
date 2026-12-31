@@ -1,4 +1,4 @@
-"""How the plugin for a harness is found.
+"""How the plugin for a harness is found, and its adapter asked for.
 
 A plugin is installed for a test as a package is: a directory on `sys.path` with a
 `.dist-info` that holds the entry point, and a module beside it. Nothing of
@@ -9,6 +9,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,8 +17,13 @@ from halley_sdk.session import plugin
 from halley_sdk.session.plugin import PluginError
 
 PLUGIN = """
+    class Adapter:
+        def import_path(self, source, destination, *, options=None):
+            return None
+
     class Plugin:
-        pass
+        def adapter(self):
+            return Adapter()
 
     def make():
         return Plugin()
@@ -58,6 +64,21 @@ def install(tmp_path, monkeypatch):
         sys.modules.pop(module, None)
 
 
+def _plugin(adapter=None):
+    """A `Plugin` around an object with the methods given."""
+    made = SimpleNamespace()
+    if adapter is not None:
+        made.adapter = adapter
+    return plugin.Plugin("harness-a", made)
+
+
+class _Raises:
+    """An object whose every attribute raises when it is read."""
+
+    def __getattr__(self, name):
+        raise RuntimeError(f"no {name} here")
+
+
 # --- finding a plugin
 
 
@@ -67,12 +88,13 @@ def test_the_plugin_of_a_harness_is_found_by_its_entry_point(install):
     found = plugin.find("harness-a")
 
     assert found.harness == "harness-a"
+    assert callable(found.adapter().import_path)
 
 
 def test_an_entry_point_may_name_a_function_that_gives_the_plugin(install):
     install("pkg-b", {"harness-b": "plugin_mod_b:make"}, {"plugin_mod_b": PLUGIN})
 
-    assert plugin.find("harness-b").harness == "harness-b"
+    assert callable(plugin.find("harness-b").adapter().import_path)
 
 
 def test_the_harnesses_that_have_a_plugin_are_listed_once_each_in_order(install):
@@ -213,12 +235,13 @@ def test_an_entry_point_that_names_something_not_callable_is_refused(install):
 
 
 def test_none_of_this_imports_atif(install):
-    """Another Python finds a plugin and has not loaded `atif`."""
+    """Another Python finds a plugin, and asks it for its adapter, and has not loaded `atif`."""
     site = install("pkg-s", {"harness-s": "plugin_mod_s:Plugin"}, {"plugin_mod_s": PLUGIN})
     script = (
         "import sys\n"
         "from halley_sdk.session import plugin\n"
         "found = plugin.find('harness-s')\n"
+        "found.adapter()\n"
         "assert 'harness-s' in plugin.installed()\n"
         "sys.exit(3 if 'atif' in sys.modules else 0)\n"
     )
@@ -233,3 +256,59 @@ def test_none_of_this_imports_atif(install):
     )
 
     assert done.returncode == 0, done.stderr
+
+
+# --- the adapter
+
+
+def test_a_plugin_without_an_adapter_is_refused():
+    with pytest.raises(PluginError, match="has no `adapter`") as refused:
+        _plugin().adapter()
+
+    assert "could not" not in str(refused.value)
+
+
+def test_an_adapter_that_is_not_a_method_is_refused():
+    made = SimpleNamespace(adapter=3)
+
+    with pytest.raises(PluginError, match="has no `adapter`"):
+        plugin.Plugin("harness-a", made).adapter()
+
+
+def test_an_adapter_that_cannot_read_a_path_is_refused():
+    with pytest.raises(PluginError, match="has no `import_path`"):
+        _plugin(adapter=lambda: SimpleNamespace(convert=lambda: None)).adapter()
+
+
+def test_an_adapter_whose_import_path_is_not_a_method_is_refused():
+    with pytest.raises(PluginError, match="has no `import_path`"):
+        _plugin(adapter=lambda: SimpleNamespace(import_path=3)).adapter()
+
+
+@pytest.mark.parametrize("error", [KeyError("no such module"), PluginError("the plugin's own")])
+def test_a_plugin_that_fails_to_give_its_adapter_is_refused(error):
+    def adapter():
+        raise error
+
+    with pytest.raises(PluginError) as refused:
+        _plugin(adapter=adapter).adapter()
+
+    assert f"could not give its adapter: {error!r}" in str(refused.value)
+
+
+def test_what_a_plugin_raises_that_is_no_exception_goes_through_its_adapter():
+    def adapter():
+        raise SystemExit(4)
+
+    with pytest.raises(SystemExit):
+        _plugin(adapter=adapter).adapter()
+
+
+def test_an_adapter_that_fails_as_it_is_looked_at_is_refused():
+    with pytest.raises(PluginError, match="could not give its adapter: RuntimeError\\('no import_path here'\\)"):
+        _plugin(adapter=_Raises).adapter()
+
+
+def test_a_plugin_that_fails_as_it_is_asked_for_a_method_is_refused():
+    with pytest.raises(PluginError, match="could not be asked for `adapter`: RuntimeError\\('no adapter here'\\)"):
+        plugin.Plugin("harness-a", _Raises()).adapter()
