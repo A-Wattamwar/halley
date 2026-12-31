@@ -309,6 +309,7 @@ fn cmd_record(
     cmd.current_dir(&paths.agent_cwd);
     cmd.env("PYTHONPATH", &paths.pypath);
     cmd.env("HALLEY_RECORD", "1");
+    set_base_urls(&mut cmd, cfg)?;
     // A recording of its own, even when this runs inside another: the shim starts one when
     // it is given none.
     cmd.env_remove("HALLEY_RECORD_CALLS");
@@ -412,6 +413,7 @@ fn cmd_ci(
         cmd.current_dir(&paths.agent_cwd);
         cmd.env("PYTHONPATH", &paths.pypath);
         cmd.env("HALLEY_REPLAY", fixture_path.to_str().unwrap_or_default());
+        set_base_urls(&mut cmd, cfg)?;
         cmd.env(
             "HALLEY_SERVED_JSON",
             served_path.to_str().unwrap_or_default(),
@@ -955,6 +957,15 @@ fn restore_repo(repo_dir: &std::path::Path, orig_head: &str, orig_branch: &str) 
         .current_dir(repo_dir)
         .status();
     eprintln!("[halley bisect] restored to {}", &orig_head[..8]);
+}
+
+/// Give the agent the provider's base URLs from the config. With none there, the agent keeps
+/// what its own environment says.
+fn set_base_urls(cmd: &mut std::process::Command, cfg: &config::HalleyConfig) -> Result<()> {
+    if let Some(urls) = cfg.shim.base_urls_env()? {
+        cmd.env("HALLEY_PROVIDER_BASE_URLS", urls);
+    }
+    Ok(())
 }
 
 fn find_fixtures(fixtures_dir: &std::path::Path, only: Option<&str>) -> Result<Vec<PathBuf>> {

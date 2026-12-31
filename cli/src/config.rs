@@ -49,6 +49,46 @@ pub struct ShimConfig {
     /// Environment variable the shim reads to determine mode.
     #[serde(default = "default_replay_env_var")]
     pub replay_env_var: String,
+
+    /// Base URLs of the provider, besides api.openai.com, Azure's hosts and `OPENAI_BASE_URL`:
+    /// a gateway, a proxy, a model served on localhost. The shim records and replays every
+    /// request under one of them.
+    #[serde(default)]
+    pub base_urls: Vec<String>,
+}
+
+impl ShimConfig {
+    /// The value of `HALLEY_PROVIDER_BASE_URLS` for the agent: the base URLs, one per line.
+    ///
+    /// Each has to be one `http://` or `https://` URL with a host. One with white space or a
+    /// control character in it would be read as more than one, or not at all, so it is refused
+    /// here, before the agent starts, rather than reported by the shim while it runs.
+    pub fn base_urls_env(&self) -> anyhow::Result<Option<String>> {
+        for url in &self.base_urls {
+            let url = url.trim();
+            let lower = url.to_ascii_lowercase();
+            let rest = lower
+                .strip_prefix("http://")
+                .or_else(|| lower.strip_prefix("https://"));
+            let has_host =
+                rest.is_some_and(|r| !r.is_empty() && !r.starts_with(['/', '?', '#', ':']));
+            if !has_host || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                anyhow::bail!(
+                    "shim.base_urls: {url:?} is not one http:// or https:// URL with a host"
+                );
+            }
+        }
+        if self.base_urls.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.base_urls
+                .iter()
+                .map(|u| u.trim())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        ))
+    }
 }
 
 #[allow(dead_code)]
@@ -119,6 +159,53 @@ mod tests {
         assert_eq!(cfg.shim.provider, "openai");
         assert_eq!(cfg.fixtures_dir, "halley/fixtures");
         assert_eq!(cfg.replay.headroom, 1.2);
+        assert!(cfg.shim.base_urls.is_empty());
+        assert_eq!(cfg.shim.base_urls_env().unwrap(), None);
+    }
+
+    #[test]
+    fn parse_base_urls() {
+        let json = r#"{
+            "agent": { "command": ["python", "agent.py"] },
+            "shim":  { "provider": "openai", "base_urls": ["http://localhost:8080/v1", " https://gw.example/openai "] }
+        }"#;
+        let cfg: HalleyConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cfg.shim.base_urls_env().unwrap().as_deref(),
+            Some("http://localhost:8080/v1\nhttps://gw.example/openai")
+        );
+    }
+
+    #[test]
+    fn an_upper_case_scheme_is_a_url() {
+        let json = r#"{"agent": {"command": ["python"]}, "shim": {"provider": "openai", "base_urls": ["HTTPS://GW.example/v1"]}}"#;
+        let cfg: HalleyConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            cfg.shim.base_urls_env().unwrap().as_deref(),
+            Some("HTTPS://GW.example/v1")
+        );
+    }
+
+    #[test]
+    fn a_base_url_that_is_not_one_url_is_refused() {
+        for bad in [
+            r#""""#,
+            r#""http://a.example/v1 http://b.example""#,
+            r#""localhost:8080/v1""#,
+            r#""ftp://files.example/""#,
+            r#""http://""#,
+            r#""https:///v1""#,
+            r#""http://a.example/\u001fv1""#,
+            r#""http://?x""#,
+            r#""http://#x""#,
+            r#""http://:80/v1""#,
+        ] {
+            let json = format!(
+                r#"{{"agent": {{"command": ["python"]}}, "shim": {{"provider": "openai", "base_urls": [{bad}]}}}}"#
+            );
+            let cfg: HalleyConfig = serde_json::from_str(&json).unwrap();
+            assert!(cfg.shim.base_urls_env().is_err(), "{bad}");
+        }
     }
 
     #[test]

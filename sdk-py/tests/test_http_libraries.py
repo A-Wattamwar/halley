@@ -109,7 +109,7 @@ def _spy(lib, kind, calls: list):
 @pytest.fixture
 def replay(tmp_path, monkeypatch):
     """Start a replay of the one-call fixture in the given mode; stop it afterwards."""
-    for variable in ("HALLEY_SERVED_JSON", "HALLEY_COST_JSON"):
+    for variable in ("HALLEY_SERVED_JSON", "HALLEY_COST_JSON", "OPENAI_BASE_URL", "HALLEY_PROVIDER_BASE_URLS"):
         monkeypatch.delenv(variable, raising=False)
 
     def start(mode: str = "pure", observations: int = 1) -> None:
@@ -126,6 +126,8 @@ def record(tmp_path, monkeypatch):
     monkeypatch.setenv("TMPDIR", str(tmp_path))
     monkeypatch.setattr("tempfile.tempdir", None)
     monkeypatch.delenv(recorder.CALLS_VAR, raising=False)
+    for variable in ("OPENAI_BASE_URL", "HALLEY_PROVIDER_BASE_URLS"):
+        monkeypatch.delenv(variable, raising=False)
     with patch("atexit.register"):
         recorder.patch()
     yield
