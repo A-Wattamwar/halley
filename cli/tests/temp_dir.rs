@@ -221,3 +221,18 @@ fn a_temporary_directory_that_is_not_there_yet_is_made() {
     assert!(stderr(&done).contains("ALL PASSED"), "{}", stderr(&done));
     assert_eq!(std::fs::read_dir(&missing).unwrap().count(), 0);
 }
+
+#[test]
+fn a_diff_whose_runner_fails_leaves_nothing() {
+    let project = Project::new("diff-runner-fail", 0);
+    // A current cassette that is not JSON: the diff runner is started, and fails.
+    std::fs::write(
+        project.root.join("fixtures/empty-hybrid-1.json"),
+        "not json",
+    )
+    .unwrap();
+    let done = project.halley(&["diff", "empty"]);
+    assert_eq!(done.status.code(), Some(1), "{}", stderr(&done));
+    assert!(stderr(&done).contains("Traceback"), "{}", stderr(&done));
+    assert_eq!(project.left(), Vec::<String>::new());
+}
