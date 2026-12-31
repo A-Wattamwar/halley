@@ -1,281 +1,207 @@
 # Halley
 
+[![CI](https://github.com/A-Wattamwar/halley/actions/workflows/ci.yml/badge.svg)](https://github.com/A-Wattamwar/halley/actions/workflows/ci.yml)
+[![Fixture replay](https://github.com/A-Wattamwar/halley/actions/workflows/halley-ci.yml/badge.svg)](https://github.com/A-Wattamwar/halley/actions/workflows/halley-ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **Your production traffic is your test suite.**
 
-Halley records your production agent runs as bit-fidelity cassettes, turns any run into a permanent regression test with one click, and replays your whole fixture library in CI at **zero LLM cost**, then bisects to the exact commit that broke it.
+Halley records the LLM calls of a production agent run, turns that run into a regression test in your repository, replays the tests in CI without calling the model, and bisects to the commit that broke one.
 
-![Halley hero demo: halley ci passes on the last-good commit, a prompt regression turns it red, and halley bisect binary-searches the commits to name the one that broke the fixture, all in pure replay mode at $0, no live API calls](docs/demo/hero-ci-bisect.gif)
+![halley ci passes on the last good commit, a prompt regression turns it red, and halley bisect names the commit that broke the fixture, all in replay with no live API calls](docs/demo/hero-ci-bisect.gif)
 
-> `halley ci` (green) → prompt regression → `halley ci` (red) → `halley bisect` names the commit. ~15 s, $0, zero live calls.
+`halley ci` passes, a prompt change breaks it, `halley bisect` names the commit. No live calls, no API cost.
 
-Self-hosted. OpenTelemetry-native. Built for the era where your model keeps changing under you.
+Halley is self-hosted and reads OpenTelemetry traces. It is pre-alpha: the loop above works end to end, and [what is and is not built](#status) is listed below.
 
----
+## Why
 
-## The problem
+Three things get hard once an LLM agent is in production:
 
-Every team shipping LLM agents hits the same three walls within a month of production:
+- **Testing costs money.** Every CI run that calls a live model is paid for again.
+- **Bugs do not reproduce.** The run that went wrong on Tuesday is gone, and the model behind it may have changed since.
+- **Regressions are silent.** A small prompt edit or a provider's model update changes behaviour with no error and no stack trace.
 
-- **You can't test cheaply.** Dev and CI traffic hammering live LLM APIs taxes every iteration.
-- **You can't reproduce bugs.** "The agent hallucinated Tuesday." Tuesday is gone, and the model behind it has shifted since.
-- **You can't tell when you got worse.** A one-word prompt tweak or a provider's quiet model upgrade degrades behavior with no stack trace, and teams lose real money before anyone notices.
+Tracing tools show what happened. Halley takes the next step: a run that happened in production becomes a test that CI runs on every change.
 
-Observability tools (Langfuse, Laminar, LangSmith, Phoenix, Helicone) show you the traces. None close the loop from "production run happened" back into "regression test our CI catches next time." **Halley closes that loop.**
+## How it works
 
----
+1. **Record.** A run is stored as a cassette: its LLM calls, tool calls, timing and cost. With the Python recorder the cassette holds the raw request and response bodies.
+2. **Promote.** In the dashboard, one click turns a run into a fixture under `halley/fixtures/` in your repository. Halley infers invariants from the run, and you edit or remove any of them before the fixture is written:
+   - structural: which tools were called, in what order, how many times
+   - schema: the shape of each LLM output and tool payload
+   - metric: bounds on latency and cost
+3. **Replay.** `halley ci` runs your code against every fixture and answers its model calls from the cassette. In the default `pure` mode a call the cassette does not hold fails the run. In `hybrid` mode that call goes to the live model and the rest stay cached. The report says which invariant broke on which fixture.
+4. **Bisect.** `halley bisect <fixture>` binary-searches your commits and names the one that broke the fixture.
 
-## What's shipped vs planned
+## Try it
 
-Pre-alpha, but the core loop works end to end today.
-
-**Shipped:** OTLP ingest across 5 trace dialects · dashboard (runs, spans, cost) · promote a run into a fixture · structural / schema / metric invariants · `halley ci` deterministic $0 replay · `halley bisect` · GitHub Action · Python record/replay shim.
-
-**Planned, not built:** semantic (LLM-as-judge) invariants (inferred and editable, but the runner is a stub, off by default) · TypeScript recorder shim · GitHub App fixture push (local repo path today) · Kubernetes Helm (Docker Compose today).
-
----
-
-## Two tiers of capture
-
-What you get depends on how you capture, and Halley is honest about it:
-
-- **Tier 1 (observability, zero Halley code):** point any OTLP instrumentation at the ingester and get the full dashboard plus automatic invariant inference. Bodies are reconstructed from `gen_ai.*` events, so they are **not** byte-faithful and can't drive bit-exact replay.
-- **Tier 2 (bit-fidelity replay, one-line client wrap):** add the recorder shim and Halley captures the full raw request/response JSON, so `halley ci` replays exact responses at **$0** and `halley bisect` is deterministic. This is the loop in the GIF above.
-
-Both write the **same** fixture format. Details: [`docs/fixture-format.md`](docs/fixture-format.md) (D53).
-
----
-
-## Install
+This replays a recorded fixture of the example agent. It needs Rust and Python 3, and no API key.
 
 ```bash
 git clone https://github.com/A-Wattamwar/halley
 cd halley
-cp .env.example .env
-docker compose up
-# dashboard   → http://localhost:3000
-# OTLP/HTTP   → http://localhost:4318
-# OTLP/gRPC   → http://localhost:4317
+
+# build the CLI
+(cd cli && cargo build --release)
+
+# the example agent's environment
+(cd examples/reasoning-agent-python && python3 -m venv .venv && .venv/bin/pip install -r requirements.txt)
+
+# replay the fixture
+cd examples/replay-target
+HALLEY_SDK_PY_PATH="$PWD/../../sdk-py" OPENAI_API_KEY=sk-halley-ci-noop TRACELOOP_BASE_URL="" \
+  ../../cli/target/release/halley ci --only reasoning-agent-math
 ```
 
-`docker compose up` brings up the ingester, dashboard, databases, and the code-only worker (promote a run → fixture, edit invariants). The `.env` carries dev-only defaults; copy it once and the stack runs with no further setup. Point any OTLP-instrumented app at the ingester and real traces start flowing.
+The run ends with `ALL PASSED` and makes no call to the model. The [fixture replay workflow](.github/workflows/halley-ci.yml) runs the same replay on every pull request.
 
----
+There is no packaged release yet: the CLI is built from source, and `halley-sdk` is not on PyPI.
 
-## Documentation
+## Run the stack
 
-New here? Read [`docs/SCENARIO.md`](docs/SCENARIO.md) first: a concrete real-world story of the loop. Then:
+```bash
+cp .env.example .env
+docker compose up
+# dashboard   http://localhost:3000
+# OTLP/HTTP   http://localhost:4318
+# OTLP/gRPC   http://localhost:4317
+```
 
-- [`docs/running-the-loop.md`](docs/running-the-loop.md): dashboard + runner + terminal, the full record → promote → CI → bisect loop.
-- [`docs/fixture-format.md`](docs/fixture-format.md): the locked fixture v1 contract and the two capture tiers.
-- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): system design and data model.
-- [`docs/ROADMAP.md`](docs/ROADMAP.md): what's shipped and what's deferred.
-- Full index: [`docs/`](docs/README.md).
+This starts the ingester, the dashboard, the databases and the worker. The `.env` file holds development defaults. Point an OTLP exporter at the ingester and runs appear in the dashboard.
 
-Quickstarts for your stack are below.
+`halley ci` and `halley bisect` re-run your code, so they execute on a runner on your own machine, where your repository, environment and keys are, and the dashboard shows the results. Every dashboard action also shows the `halley` command to run in a terminal instead. [`docs/running-the-loop.md`](docs/running-the-loop.md) has the details.
 
----
+## Two ways to capture a run
 
-## Dashboard + runner + terminal
+| | What you add | What you get |
+|---|---|---|
+| **Traces only** | Point your existing OTLP instrumentation at the ingester. No Halley code. | The dashboard and inferred invariants. Bodies are rebuilt from trace events, so they are not exact and cannot drive replay. |
+| **Recorder** | `halley_sdk.patch()` in a Python app, or run it under `halley record`. | Raw request and response bodies, which `halley ci` and `halley bisect` replay exactly. |
 
-The dashboard drives the whole loop: promote a run, edit invariants, **Run CI**, **Run bisect**.
+Both write the same fixture format, described in [`docs/fixture-format.md`](docs/fixture-format.md).
 
-The two actions that re-run *your* code, `halley ci` and `halley bisect`, execute on a lightweight **runner on your machine** (the worker, run on the host), not in a generic server container. Replaying your agent needs your repo, your venv, and your keys, the same reason `git bisect`, GitHub self-hosted runners, and Buildkite agents all execute where the code lives. The dashboard enqueues and displays; the runner executes and streams results back.
+## Status
 
-Prefer the terminal? Every dashboard action shows the exact `halley` command to copy, so the runner is never a hidden requirement. When no runner is connected, the buttons switch to **Copy command** and jobs resolve to an honest `needs_runner` state, never a fake spinner.
+Built:
 
-Full model, including which worker runs what, host vs. in-network ports, and starting a host runner: [`docs/running-the-loop.md`](docs/running-the-loop.md).
+- OTLP ingest for five trace formats (table below)
+- dashboard: runs, spans, cost
+- promoting a run to a fixture, with structural, schema and metric invariants
+- `halley record`, `halley ci`, `halley diff`, `halley bisect`
+- a GitHub Actions workflow that replays the fixtures on each pull request and publishes the results as a check
+- the Python recorder
 
----
+Limits of the recorder today:
 
-## Proof: CI on every PR
+- It records calls to OpenAI and Azure OpenAI made through `httpx` or `httpx2`, which the `openai` Python package is built on. Other providers are not recorded ([#5](https://github.com/A-Wattamwar/halley/issues/5)).
+- Streamed responses are passed through and not recorded ([#6](https://github.com/A-Wattamwar/halley/issues/6)).
 
-[![Halley CI](https://github.com/A-Wattamwar/halley/actions/workflows/ci.yml/badge.svg)](https://github.com/A-Wattamwar/halley/actions/workflows/ci.yml)
-[![Fixture Replay ($0)](https://github.com/A-Wattamwar/halley/actions/workflows/halley-ci.yml/badge.svg)](https://github.com/A-Wattamwar/halley/actions/workflows/halley-ci.yml)
+Not built:
 
-Halley ships a GitHub Action ([`.github/workflows/halley-ci.yml`](.github/workflows/halley-ci.yml)) that replays the fixture library in **pure mode ($0, no live calls)** on every pull request, publishes JUnit results as a PR check, and on failure posts a comment with the `halley diff` and `halley bisect` commands to investigate. A second workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) builds and tests the codebase and permanently guards the D22 canonical-hash contract with a Python↔Rust parity check.
+- semantic invariants judged by an LLM (the runner is a stub and is off)
+- a TypeScript recorder
+- pushing fixtures through a GitHub App (fixtures are written to a local repository path)
+- a Helm chart (Docker Compose only)
 
----
+In progress: recording whole coding-agent sessions, to play back and fork. The design is [`docs/session-cassettes.md`](docs/session-cassettes.md). [`docs/ROADMAP.md`](docs/ROADMAP.md) has the rest.
 
-## What Halley does
+## Supported trace formats
 
-Halley is an OpenTelemetry-native observability backend with one hero capability wrapped around it.
+The ingester normalizes five formats into one schema. Attributes it does not know are kept as they are.
 
-### Record
-Every production agent run becomes a **cassette**: the exact sequence of LLM calls, tool inputs, tool outputs, timing, and intermediate state. With the Tier-2 recorder shim, this is bit-fidelity capture of raw request and response bodies, not best-effort reconstruction.
+| Format | Detected by | Adapter |
+|---|---|---|
+| halley-raw | `source_dialect = "halley-raw"` | [halley_raw.rs](ingester/src/normalizer/halley_raw.rs) |
+| OpenLLMetry / Traceloop (legacy) | any `traceloop.*` attribute | [openllmetry.rs](ingester/src/normalizer/openllmetry.rs) |
+| OpenInference / Phoenix | `openinference.span.kind` or `llm.model_name` | [openinference.rs](ingester/src/normalizer/openinference.rs) |
+| Vercel AI SDK | `ai.operationId` or `ai.model.*` | [vercel_ai.rs](ingester/src/normalizer/vercel_ai.rs) |
+| OpenTelemetry GenAI | `gen_ai.system` or `gen_ai.provider.name` | [otel_genai.rs](ingester/src/normalizer/otel_genai.rs) |
 
-### Promote
-One click on any run in the dashboard turns it into a permanent fixture in your repo's test library. Halley automatically infers invariants from the run:
+They are tried in that order. Recent Traceloop versions emit the OpenTelemetry GenAI conventions and go through that adapter; see [`docs/research/openllmetry-2026-migration.md`](docs/research/openllmetry-2026-migration.md).
 
-- **Structural**: which tools got called, in what order, how many times.
-- **Schema**: the shape of each LLM output and tool payload.
-- **Metric**: latency and cost bounds.
-- **Semantic** *(planned, not yet shipped)*: optional LLM-as-judge for "is the new output equivalent to the recorded one." The runner is a stub and ships off by default. See the deferrals in [`docs/ROADMAP.md`](docs/ROADMAP.md).
+Quickstarts:
 
-You edit, tighten, or remove any inferred invariant before it lands in the repo.
-
-### Replay in CI
-`halley ci` replays your entire fixture library against the current code. Zero live LLM calls when the cassette matches. When a prompt changes, Halley runs in hybrid mode: tool responses stay cached, only the drifted LLM call goes live. A full failing run shows exactly which invariant broke on which fixture.
-
-### Bisect
-When a regression fires, `halley bisect` binary-searches recent commits and points at the change that broke the invariant: prompt diff, model version bump, framework upgrade, new tool version. The error message names the commit.
-
-### Audit
-Every fixture is a reproducible record of what the agent did and why. For regulated industries that need to reproduce an agent decision on demand, the cassette is the audit trail.
-
----
-
-## Who this is for
-
-**Teams shipping LLM agents to production** who are tired of rediscovering the same customer bug, deploying prompt changes based on three hand-picked examples, paying for the same test inputs repeatedly, and not knowing whether today's model still handles yesterday's edge cases.
-
-**Regulated industries** (finance, healthcare, legal) that need agent decisions to be reproducible on demand and currently cannot guarantee that.
-
-**Open-source maintainers of agent frameworks** who want CI that proves their changes do not regress real user workflows.
-
----
-
-## How Halley compares
-
-Halley is compatible with any OTLP-emitting instrumentation, including OpenLLMetry, OpenInference, OpenTelemetry GenAI semantic conventions, Vercel AI SDK, Pydantic AI, and raw provider SDK auto-instrumentation. If your app already exports OTLP, you are most of the way to Tier 1.
-
-| If you want... | Use... |
+| Stack | Guide |
 |---|---|
-| Browser-agent replay and session recording | [Laminar](https://laminar.sh) |
-| LangChain-native interactive debugging | LangSmith |
-| A proxy that handles routing and cost tracking | Helicone |
-| The broadest open-source LLM data platform | [Langfuse](https://langfuse.com) |
-| OpenInference-first eval tooling | Arize Phoenix |
-| Managed eval-first CI/CD gating | Braintrust, Latitude |
-| **Self-hosted backend that turns production runs into deterministic regression tests and catches prompt and model regressions in CI for free** | **Halley** |
+| Python + OpenAI (Traceloop) | [quickstart-python.md](docs/quickstart/quickstart-python.md) |
+| Node.js + OpenAI (OpenInference) | [quickstart-typescript.md](docs/quickstart/quickstart-typescript.md) |
+| Next.js + Vercel AI SDK | [quickstart-vercel.md](docs/quickstart/quickstart-vercel.md) |
 
-Halley is not a Langfuse or Laminar replacement. It is the regression-testing loop those platforms do not ship. Use Halley because you want cheap, deterministic CI against real production scenarios, not because you want another dashboard.
-
----
-
-## Architecture at a glance
+## Architecture
 
 ```mermaid
 flowchart TD
-    app["Your AI app<br/>OpenLLMetry · OpenInference · Vercel AI SDK · OTEL GenAI · halley-raw"]
+    app["Your app<br/>OpenLLMetry · OpenInference · Vercel AI SDK · OTel GenAI · halley-raw"]
     app -->|"OTLP/gRPC :4317 · OTLP/HTTP :4318 · POST /v1/spans/json"| ingester
 
-    subgraph ingester["Rust Ingester"]
-        normalizer["Normalizer<br/>halley-raw · openllmetry · openinference · vercel-ai · otel-genai"]
+    subgraph ingester["Rust ingester"]
+        normalizer["Normalizer"]
     end
 
-    ingester -->|CanonicalSpan| redis["Redis Streams<br/>halley:spans"]
-    redis --> writer["Writer Task<br/>same binary"]
+    ingester -->|CanonicalSpan| redis["Redis Streams"]
+    redis --> writer["Writer task<br/>same binary"]
     writer --> clickhouse[("ClickHouse<br/>observations · bodies · pricing")]
     writer --> postgres[("Postgres<br/>auth · projects · API keys · jobs")]
-    clickhouse --> dashboard["Next.js Dashboard"]
+    clickhouse --> dashboard["Next.js dashboard"]
     postgres --> dashboard
-    dashboard -->|promote| fixtures["halley/fixtures/<br/>in your repo"]
-    fixtures --> ci["halley ci<br/>replay + bisect"]
+    dashboard -->|promote| fixtures["halley/fixtures/<br/>in your repository"]
+    fixtures --> ci["halley ci · halley bisect"]
 ```
 
-Full system design in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-
----
-
-## Quickstarts
-
-Pick the quickstart that matches your stack. Each is under 150 lines: prerequisites, install, setup snippet, verification SQL, and a link to a fully working example app under `examples/`.
-
-| Stack | Quickstart | `source_dialect` |
-|---|---|---|
-| Python + OpenAI (Traceloop / OpenLLMetry) | [quickstart-python.md](docs/quickstart/quickstart-python.md) | `otel-genai` |
-| Node.js + OpenAI (OpenInference) | [quickstart-typescript.md](docs/quickstart/quickstart-typescript.md) | `openinference` |
-| Next.js + Vercel AI SDK | [quickstart-vercel.md](docs/quickstart/quickstart-vercel.md) | `vercel-ai` |
-
-Once you have fixtures, [`docs/running-the-loop.md`](docs/running-the-loop.md) walks the full record → promote → CI → bisect loop across the dashboard, runner, and terminal.
-
----
-
-## Supported instrumentation
-
-Halley normalizes spans from five dialects into a single canonical schema. No code changes required. Point your existing OTLP exporter at the ingester.
-
-| Dialect | Detection | Status | Adapter |
-|---|---|---|---|
-| halley-raw | `source_dialect = "halley-raw"` field | ✅ Stable | [halley_raw.rs](ingester/src/normalizer/halley_raw.rs) |
-| OpenLLMetry / Traceloop (legacy) | any `traceloop.*` attribute | ✅ Supported | [openllmetry.rs](ingester/src/normalizer/openllmetry.rs) |
-| OpenInference / Phoenix | `openinference.span.kind` or `llm.model_name` | ✅ Supported | [openinference.rs](ingester/src/normalizer/openinference.rs) |
-| Vercel AI SDK | `ai.operationId` or `ai.model.*` | ✅ Supported | [vercel_ai.rs](ingester/src/normalizer/vercel_ai.rs) |
-| OTEL GenAI semconv | `gen_ai.system` or `gen_ai.provider.name` (fallback) | ✅ Supported | [otel_genai.rs](ingester/src/normalizer/otel_genai.rs) |
-
-Detection runs in priority order: halley-raw → OpenLLMetry → OpenInference → Vercel AI → OTEL GenAI. Unknown attributes from any dialect are preserved verbatim in the `attributes` map and never dropped.
-
-> **Note on OpenLLMetry / Traceloop:** `traceloop-sdk >= 0.55.0` (released 2026-03-29) migrated to pure OTEL GenAI semconv and no longer emits `traceloop.*` attributes. Traffic from modern Traceloop versions routes through the `otel-genai` adapter. The `openllmetry` adapter handles users on `traceloop-sdk < 0.55` (legacy `traceloop.*` namespace). See [`docs/research/openllmetry-2026-migration.md`](docs/research/openllmetry-2026-migration.md).
-
----
-
-## Tech stack
-
-| Layer | Choice |
+| Part | Built with |
 |---|---|
 | Ingester | Rust (`tokio`, `axum`, `tonic`, `prost`) |
-| Queue and buffer | Redis Streams |
-| Hot storage | ClickHouse (spans and contents) |
-| Warm storage | Postgres (auth, projects, API keys, invariant definitions) |
-| Fixture format | Portable JSON and content blobs under `halley/fixtures/` in your repo |
-| CI harness | `halley` CLI (Rust) plus GitHub Action |
-| Dashboard | Next.js 14 (App Router, Server Components) + Tailwind + shadcn/ui |
-| Recorder shim | Python (`sdk-py/`), wraps the provider client for Tier-2 bit-fidelity capture; TypeScript shim planned |
-| Protocol | OTLP (gRPC and HTTP) aligned with OpenTelemetry GenAI semantic conventions |
-| Worker | Node.js, BullMQ jobs for invariant inference, fixture write, CI replay, and bisect |
-| Orchestration | Docker Compose (local); Kubernetes Helm planned post-launch |
+| Queue | Redis Streams |
+| Storage | ClickHouse for spans and bodies, Postgres for accounts, projects and jobs |
+| CLI | Rust |
+| Dashboard | Next.js 14, Tailwind |
+| Worker | Node.js, BullMQ |
+| Recorder | Python (`sdk-py/`) |
 
----
+The full design is in [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md), and the decisions behind it in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
-## What it looks like
+## Screenshots
 
-Promote a run, edit invariants, then run CI and bisect against the real repo, with a runner-status pill and copy-paste terminal commands for every action.
+![A CI result in the dashboard: 19 of 19 invariants passed in a replay with no live calls](docs/screenshots/run-ci-result.png)
 
-![Run CI result showing 19 of 19 invariants passed for a pure-mode fixture replay](docs/screenshots/run-ci-result.png)
-*A Run CI result: 19/19 invariants passed, $0 pure-mode replay.*
+![A bisect result in the dashboard, naming the commit that broke the fixture](docs/screenshots/bisect-result.png)
 
-![Bisect result naming the offending commit that broke the fixture](docs/screenshots/bisect-result.png)
-*A bisect result: the offending commit, named.*
-
-More screenshots (runs list, span inspector, runner states, API keys) are in [`docs/screenshots/`](docs/screenshots/).
-
----
+More are in [`docs/screenshots/`](docs/screenshots/).
 
 ## Performance
 
-Single-node HTTP ingest load test (Phase 2, Week 4).
+One load test of HTTP ingest, on an Apple M2 with 8 GB of RAM and every service in Docker on that machine: 4,792 spans a second sustained for five minutes, 1,438,636 spans written with none lost, p50 1.69 ms, p95 113.93 ms, p99 185.15 ms. The load generator could not keep to its target rate and dropped 61,389 iterations, and the ClickHouse writer was the limit. The write-up is decision D36 in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
-| Metric | Result |
-|---|---|
-| **Achieved sustained RPS** | **4,792 spans/sec** |
-| p50 latency | 1.69 ms |
-| p95 latency | 113.93 ms |
-| p99 latency | 185.15 ms |
-| Error rate | 0.00% |
-| Test duration | 5 minutes |
-| Total spans ingested | 1,438,636 |
-| ClickHouse rows written | 1,438,636 (0 data loss) |
-
-**Hardware:** Apple M2, 8 GB RAM, Docker Desktop (all services co-located).
-
-**Bottleneck:** The ingester receiver is not the bottleneck. The 5-second sanity check achieved ~9K RPS with 5 VUs. At 5K RPS sustained, the ClickHouse writer becomes the constraint: batch inserts at 100ms intervals with a single writer task limit throughput to ~4.8K spans/sec. The Redis stream absorbed the burst (peak lag ~1.48M entries) and the writer drained all entries with 0 data loss after the test ended. p99 latency exceeded the 50ms target because the Redis `XADD` call occasionally queues behind the writer's batch flush.
-
-**Reproduce:**
 ```bash
 docker compose up -d && make ready
 make load-test
 ```
 
----
+## Documentation
+
+- [`docs/SCENARIO.md`](docs/SCENARIO.md): the loop told as one story. Start here.
+- [`docs/running-the-loop.md`](docs/running-the-loop.md): dashboard, runner and terminal, from recording to bisect.
+- [`docs/fixture-format.md`](docs/fixture-format.md): the fixture format.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md): system design and data model.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md): what is built and what is deferred.
+- [`docs/`](docs/README.md): the full index.
+
+## Development
+
+```bash
+pip install -e "sdk-py/[dev]"
+python -m pytest sdk-py/tests
+```
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) builds and tests every part on each pull request. Bugs and gaps are tracked in the [issues](https://github.com/A-Wattamwar/halley/issues).
 
 ## License
 
 MIT. See [`LICENSE`](LICENSE).
 
----
-
 ## Authors
 
-Built by [Ayush Wattamwar](https://ayushwattamwar.com) and [Hridaya Dande](https://hridayadande.com/). We built this together.
+Built by [Ayush Wattamwar](https://ayushwattamwar.com) and [Hridaya Dande](https://hridayadande.com/).
 
-Named after Edmond Halley, who turned a noisy archive of past observations into a reliable prediction of the future. Which is what this tool does for agents.
+Named after Edmond Halley, who turned an archive of past observations into a prediction that held.
