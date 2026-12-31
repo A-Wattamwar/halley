@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 mod config;
 
@@ -14,6 +15,11 @@ struct Cli {
     /// Path to halley.config.json (default: ./halley.config.json)
     #[arg(long, default_value = "halley.config.json")]
     config: PathBuf,
+
+    /// Keep the run's temporary directory, and say where it is, for debugging. After a
+    /// replay it holds the calls served, prompts and responses included.
+    #[arg(long, global = true)]
+    keep_temp: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -60,21 +66,32 @@ enum Command {
     },
 }
 
-fn main() -> Result<()> {
+// A command gives back the status to exit with, rather than calling `std::process::exit`, so
+// that what it holds is dropped first: its temporary directory is removed however it ends.
+fn main() -> Result<ExitCode> {
     let cli = Cli::parse();
 
     let cfg = config::load(&cli.config)
         .with_context(|| format!("reading config from {}", cli.config.display()))?;
+    let keep = cli.keep_temp;
 
     match cli.command {
-        Command::Record { input } => cmd_record(&cli.config, &cfg, input),
+        Command::Record { input } => cmd_record(&cli.config, &cfg, input, keep),
         Command::Ci {
             only,
             junit,
             mode,
             allow_irreversible,
-        } => cmd_ci(&cli.config, &cfg, only, &junit, &mode, allow_irreversible),
-        Command::Diff { fixture } => cmd_diff(&cli.config, &cfg, &fixture),
+        } => cmd_ci(
+            &cli.config,
+            &cfg,
+            only,
+            &junit,
+            &mode,
+            allow_irreversible,
+            keep,
+        ),
+        Command::Diff { fixture } => cmd_diff(&cli.config, &cfg, &fixture, keep),
         Command::Bisect {
             fixture,
             good,
@@ -85,11 +102,78 @@ fn main() -> Result<()> {
             &fixture,
             good.as_deref(),
             repo.as_deref(),
+            keep,
         ),
     }
 }
 
 // ── Shared setup ─────────────────────────────────────────────────────────
+
+/// The run's own temporary directory: the shim's `sitecustomize.py`, and after a replay the
+/// calls served, prompts and responses included.
+///
+/// It is made new for each run, under a name no earlier run used, and only its owner can
+/// read it. It is removed when it is dropped, whether the run passed or failed, unless it is
+/// kept. A run that is killed, or interrupted with Ctrl-C, leaves it.
+struct TempDir {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl TempDir {
+    fn new(keep: bool) -> Result<Self> {
+        use std::hash::BuildHasher;
+        #[cfg(unix)]
+        use std::os::unix::fs::DirBuilderExt;
+
+        let base = std::env::temp_dir();
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        for attempt in 0u32..16 {
+            // `RandomState` is seeded from the system's randomness: a name not to be guessed.
+            let token = std::collections::hash_map::RandomState::new().hash_one(attempt);
+            let path = base.join(format!("halley-shim-{}-{token:016x}", std::process::id()));
+            // `create`, not `create_dir_all`: a directory that is there already is not this run's.
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self { path, keep }),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "creating the run's temporary directory in {}",
+                            base.display()
+                        )
+                    })
+                }
+            }
+        }
+        anyhow::bail!(
+            "creating the run's temporary directory in {}: every name tried is taken",
+            base.display()
+        )
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if self.keep {
+            eprintln!(
+                "[halley] kept the run's temporary directory: {}",
+                self.path.display()
+            );
+            return;
+        }
+        if let Err(error) = std::fs::remove_dir_all(&self.path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                eprintln!(
+                    "[halley] could not remove the run's temporary directory {}: {error}",
+                    self.path.display()
+                );
+            }
+        }
+    }
+}
 
 #[allow(dead_code)]
 struct ResolvedPaths {
@@ -99,11 +183,14 @@ struct ResolvedPaths {
     fixtures_dir: PathBuf,
     site_dir: PathBuf,
     pypath: String,
+    // Last, so that it is dropped last.
+    temp: TempDir,
 }
 
 fn resolve_paths(
     config_path: &std::path::Path,
     cfg: &config::HalleyConfig,
+    keep_temp: bool,
 ) -> Result<ResolvedPaths> {
     let parent = config_path
         .parent()
@@ -144,8 +231,8 @@ fn resolve_paths(
         agent_cwd.join(&cfg.fixtures_dir)
     };
 
-    let site_dir = std::env::temp_dir().join(format!("halley-shim-{}", std::process::id()));
-    std::fs::create_dir_all(&site_dir).context("creating shim site dir")?;
+    let temp = TempDir::new(keep_temp)?;
+    let site_dir = temp.path.clone();
     std::fs::write(
         site_dir.join("sitecustomize.py"),
         "import halley_sdk.auto\n",
@@ -171,6 +258,7 @@ fn resolve_paths(
         fixtures_dir,
         site_dir,
         pypath,
+        temp,
     })
 }
 
@@ -180,8 +268,9 @@ fn cmd_record(
     config_path: &std::path::Path,
     cfg: &config::HalleyConfig,
     input: Option<String>,
-) -> Result<()> {
-    let paths = resolve_paths(config_path, cfg)?;
+    keep_temp: bool,
+) -> Result<ExitCode> {
+    let paths = resolve_paths(config_path, cfg, keep_temp)?;
 
     eprintln!(
         "[halley record] fixtures_dir = {}",
@@ -235,7 +324,7 @@ fn cmd_record(
     }
 
     eprintln!("[halley record] agent exited successfully — fixture written by shim.");
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 // ── halley ci ────────────────────────────────────────────────────────────
@@ -247,8 +336,9 @@ fn cmd_ci(
     junit_path: &std::path::Path,
     mode: &str,
     allow_irreversible: bool,
-) -> Result<()> {
-    let paths = resolve_paths(config_path, cfg)?;
+    keep_temp: bool,
+) -> Result<ExitCode> {
+    let paths = resolve_paths(config_path, cfg, keep_temp)?;
 
     eprintln!(
         "[halley ci] fixtures_dir = {}",
@@ -263,7 +353,7 @@ fn cmd_ci(
             "[halley ci] no fixtures found in {}",
             paths.fixtures_dir.display()
         );
-        return Ok(());
+        return Ok(ExitCode::SUCCESS);
     }
 
     eprintln!(
@@ -462,19 +552,20 @@ fn cmd_ci(
 
     if any_failed {
         eprintln!("[halley ci] FAILED — some invariants did not pass.");
-        std::process::exit(1);
+        return Ok(ExitCode::FAILURE);
     }
 
     eprintln!("[halley ci] ALL PASSED");
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_diff(
     config_path: &std::path::Path,
     cfg: &config::HalleyConfig,
     fixture_slug: &str,
-) -> Result<()> {
-    let paths = resolve_paths(config_path, cfg)?;
+    keep_temp: bool,
+) -> Result<ExitCode> {
+    let paths = resolve_paths(config_path, cfg, keep_temp)?;
     let fixtures_dir = &paths.fixtures_dir;
 
     // Find the baseline fixture.
@@ -500,7 +591,7 @@ fn cmd_diff(
         Some(p) => p.clone(),
         None => {
             eprintln!("[halley diff] No hybrid cassette found for '{fixture_slug}'. Run `halley ci --mode hybrid` first.");
-            return Ok(());
+            return Ok(ExitCode::SUCCESS);
         }
     };
 
@@ -525,9 +616,10 @@ fn cmd_diff(
     }
 
     if !diff_output.status.success() {
-        std::process::exit(diff_output.status.code().unwrap_or(1));
+        let code = diff_output.status.code().unwrap_or(1);
+        return Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)));
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 // ── halley bisect ─────────────────────────────────────────────────────────
@@ -582,8 +674,9 @@ fn cmd_bisect(
     fixture_slug: &str,
     good_ref: Option<&str>,
     repo_override: Option<&str>,
-) -> Result<()> {
-    let paths = resolve_paths(config_path, cfg)?;
+    keep_temp: bool,
+) -> Result<ExitCode> {
+    let paths = resolve_paths(config_path, cfg, keep_temp)?;
 
     // Determine the target repo directory.
     let repo_dir = if let Some(r) = repo_override {
@@ -747,10 +840,10 @@ fn cmd_bisect(
         println!("BISECT_RESULT: {final_hash} {final_subject}");
     } else {
         eprintln!("[halley bisect] could not confirm a single bad commit — range may be flaky or too narrow.");
-        std::process::exit(1);
+        return Ok(ExitCode::FAILURE);
     }
 
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 /// Test a commit up to `n` times; treat as passing only if it passes every time.
