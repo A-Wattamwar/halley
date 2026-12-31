@@ -404,17 +404,21 @@ file.
 A recording is one fixture, whichever process made each call. The first Python
 process of the recording makes a directory for the calls, in the system's
 temporary directory, and names it to the processes it starts. Each writes the
-calls it captures there as it captures them. When the first process exits it
-writes the fixture from the calls of all of them, in the order a replay is
-evaluated in, and removes the directory.
+calls it captures there as it captures them. When a process exits it writes the
+fixture from the calls of all of them so far, in the order a replay is evaluated
+in. The last to exit removes the directory.
+A process asked for another fixture, by its own `HALLEY_FIXTURES_DIR` or
+`HALLEY_FIXTURE_SLUG`, records a fixture of its own.
 
-- A call made after the first process has exited is not recorded, and the shim
-  says so.
-- If the first process is killed, no fixture is written and the directory, with
-  the calls in it, is left behind.
+- If the last process to exit is killed, or leaves by `os._exit`, the directory,
+  with the calls in it, is left behind.
+- A process that loads the shim after every other process of the recording has
+  exited records nothing, and the shim says so.
 - Two Python processes of which neither started the other, such as two that a
   shell script runs, are two recordings. The second replaces the first's
   fixture.
+- Off POSIX, where no lock can tell that a process has exited, the directory is
+  left behind.
 
 ### Tool-effect-safe replay: in-process tool limitation
 

@@ -1525,25 +1525,34 @@ catch the interrupt or handle the signal itself.
 **Tradeoff:** from a thread, the agent's `finally` blocks and exit handlers do not run. The
 calls served before the miss are already on disk (D59).
 
-### D61. One process writes a recording's fixture: the first to load the shim.
+### D61. The processes of a recording share it, and each writes the fixture when it leaves.
 
 Every Python process the agent starts loads the shim in record mode too. Each that captured a
 call wrote the whole fixture when it exited, so the fixture held the calls of the last one to
 exit (#16). With no slug given, each wrote a fixture of its own.
 
-The first process of a recording now makes a private directory for the calls and puts its path
-and its own pid in the environment, `HALLEY_RECORD_CALLS` and `HALLEY_RECORD_FIRST`, which the
-processes it starts inherit. Each process appends the calls it captures to a file of its own
-there, as D59 does for a replay. The first process writes the fixture from all of them when it
-exits, in the order of D59, and removes the directory. A process that replaces itself with
-`exec` keeps its pid, so it is still the first.
+The first process of a recording now makes a private directory for the calls, names it in
+`HALLEY_RECORD_CALLS`, which the processes it starts inherit, and keeps there the fixture to
+write: its directory, its slug and the run id. A process asked for that fixture joins the
+recording. It holds a lock on a member file of its own while it runs, and appends the calls it
+captures to a file of its own, as D59 does for a replay. When it exits it writes the fixture
+from the calls of every process so far, in the order of D59. It does so under a lock on the
+recording, so the process that writes last has read last. A member that no other member outlives
+removes the directory once the fixture is written. The system drops a member's lock when the
+process exits, however it exits, and when it replaces itself with `exec`. A forked child shares
+its parent's lock, so the recording lasts while either runs.
 
-Set aside: every process merging its calls into the fixture when it exits. That needs a lock
-between processes, and loses the calls of a process that leaves without its exit handlers, such
-as a forked child that ends with `os._exit`. Also set aside: the CLI writing the fixture after the agent exits. The
-shim is used without the CLI too, and would then write nothing.
+A process asked for another fixture, by its own `HALLEY_FIXTURES_DIR` or `HALLEY_FIXTURE_SLUG`,
+starts a recording of its own. `halley record` always starts one.
 
-**Tradeoff:** a call made after the first process has exited is not recorded. If the first
-process is killed, no fixture is written and its directory of calls stays in the temporary
-directory. Two Python processes that a launcher which is not Python starts are two recordings,
-as before.
+Set aside: the first process alone writing the fixture. A first process that replaced itself
+with a program that is not Python, as `dotenv run` does, or that left by `os._exit`, then wrote
+none, where `main` had written one. Also set aside: the CLI writing the fixture after the agent
+exits. The shim is used without the CLI too.
+
+**Tradeoff:** if the last process to leave does not run its exit handlers, because it is killed
+or calls `os._exit`, the directory of calls stays in the temporary directory, and a call it made
+after the last write is not in the fixture. A process that loads the shim after every other
+process of its recording has exited records nothing, and says so for each call. Without `fcntl`,
+off POSIX, no process is known to have left, so the directory stays. Two Python processes that a
+launcher which is not Python starts are two recordings, as before.
