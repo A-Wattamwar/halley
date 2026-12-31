@@ -389,6 +389,17 @@ agent's runs then: no `finally` block and no exit handler. The process ends
 there even if the shim cannot print the miss, as on a closed standard output;
 it then says why on the standard error, if it can.
 
+A child the agent makes with `os.fork()` from a thread is still in that
+thread's function, though Python makes the thread the child's main thread. So
+is a child forked from such a child's main thread. A miss there raises
+`SystemExit`, so the agent's `finally` blocks run, and a `ProcessPoolExecutor`
+passes it on to the process that reads the result. If it reaches the end of the
+thread's function, the shim ends the child with the status; the child's exit
+handlers do not run. A child forked from a thread that `threading` did not
+start, such as one `_thread` started, is ended at once. A child forked from the
+main thread of the agent's own process unwinds as that thread does, exit
+handlers included.
+
 Every Python process the agent starts loads the shim. Each writes the calls it
 serves, as it serves them, to a file of its own, and the run is evaluated on
 the calls of all of them. One process's calls keep their order; processes are
