@@ -1548,23 +1548,33 @@ process is killed, no fixture is written and its directory of calls stays in the
 directory. Two Python processes that a launcher which is not Python starts are two recordings,
 as before.
 
-### D62. A child forked from a thread ends at once on a miss, as the thread would.
+### D62. A child forked from a thread raises the miss, and is ended at the end of the thread.
 
 A child made by `os.fork()` in a thread has one thread, the one that forked, and Python makes it
 the child's main thread. `_end_run` took a miss there for a miss in the main thread and raised
-`SystemExit`. The child is still in the thread's function, so `SystemExit` ended it with 0 (#19).
+`SystemExit`. The child is still in the thread's function, so `SystemExit` ended it with 0
+(#19).
 
-`_end_run` now compares the current thread with the main thread the process had when the shim
-loaded, kept in `_main_thread_at_load`. A child forked from that thread keeps it and still
-raises `SystemExit`. Any other thread ends the process at once, as in D60.
+`_end_run` now tells such a child by its main thread: one that `threading` started, of a class
+that is neither `threading._MainThread` nor `threading._DummyThread`. There it reports the miss,
+wraps the child's `threading.excepthook`, and raises `SystemExit`. The agent's `finally` blocks
+run, and code that passes `SystemExit` on still does: `ProcessPoolExecutor` raises it in the
+process that reads the result, and `multiprocessing` ends the child with its status. If it
+reaches the end of the thread's function, the hook ends the child with the status, once the
+standard streams are flushed. A child forked from a thread that `threading` did not start has a
+new `_MainThread`, and is ended at once, as in D60. The main thread, and a child forked from it,
+raise `SystemExit` as before: the shim compares the thread with the main thread the process had
+when it loaded.
 
-Set aside: ending every forked child at once, by comparing the pid with the one the shim loaded
-in. A child forked from the main thread would lose its `finally` blocks and exit handlers for
-nothing, since `SystemExit` ends it with the status. Also set aside: telling a thread by its
-class, `threading._MainThread`, which is private. A child forked from a thread that `_thread`
-started gets a new `_MainThread`, so that test misses it.
+Set aside: ending such a child at once, as the first version of this change did. A
+`ProcessPoolExecutor` worker forked from a thread then died, the agent got `BrokenProcessPool`,
+and an agent that caught `Exception` exited 0 (review of #21). Also set aside: ending every
+forked child at once, by its pid. A child forked from the main thread would lose its `finally`
+blocks and exit handlers for nothing.
 
-**Tradeoff:** a child forked from a thread that loads the shim itself, after the fork, is still
-taken for a main thread, and a miss there ends it with 0. A child that `multiprocessing` forks
-from a thread already ended with the status, since `multiprocessing` catches `SystemExit`; it
-now ends at once, and its `finally` blocks no longer run.
+**Tradeoff:** the shim reads two private classes of `threading`. Without them, a child forked
+from a thread that `threading` did not start ends with 0 again; a test covers it. A child forked
+from such a thread that loads the shim itself, after the fork, still ends with 0. A child forked
+from a thread does not run its exit handlers, as before. A worker's `SystemExit` that
+`ProcessPoolExecutor` raises in one of the agent's own threads ends that thread alone, as before
+this change.
