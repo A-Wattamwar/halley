@@ -18,6 +18,11 @@ struct Project {
 impl Project {
     /// `agent_exit` is the status the agent exits with.
     fn new(name: &str, agent_exit: i32) -> Self {
+        Self::with_agent(name, &format!("import sys; sys.exit({agent_exit})"))
+    }
+
+    /// `agent` is the Python the agent runs.
+    fn with_agent(name: &str, agent: &str) -> Self {
         use std::hash::BuildHasher;
         let token = std::collections::hash_map::RandomState::new().hash_one(name);
         let root = std::env::temp_dir().join(format!("halley-cli-test-{name}-{token:016x}"));
@@ -31,7 +36,7 @@ impl Project {
         .unwrap();
         let config = serde_json::json!({
             "agent": {
-                "command": ["python3", "-c", format!("import sys; sys.exit({agent_exit})")],
+                "command": ["python3", "-c", agent],
                 "fixture_slug": "recorded",
             },
             "shim": {"provider": "openai", "replay_env_var": "HALLEY_MODE"},
@@ -270,4 +275,37 @@ fn a_bisect_that_confirms_no_bad_commit_leaves_nothing() {
         stderr(&done)
     );
     assert_eq!(project.left(), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_directory_that_cannot_be_removed_stays_and_is_named() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // The agent makes, in the run's directory, a directory that its owner cannot write to,
+    // with a file in it. The run's directory is where the shim's `sitecustomize.py` is.
+    let project = Project::with_agent(
+        "unremovable",
+        "import os, sitecustomize\n\
+         held = os.path.join(os.path.dirname(sitecustomize.__file__), 'held')\n\
+         os.mkdir(held)\n\
+         open(os.path.join(held, 'file'), 'w').close()\n\
+         os.chmod(held, 0o500)\n",
+    );
+    if std::fs::metadata(&project.root).unwrap().uid() == 0 {
+        return; // root removes it all the same
+    }
+    let done = project.halley(&["ci", "--junit", "results.xml"]);
+    let left = project.left();
+    // So that the project can be removed, whatever the test finds.
+    for name in &left {
+        let held = project.tmp.join(name).join("held");
+        let _ = std::fs::set_permissions(held, std::fs::Permissions::from_mode(0o700));
+    }
+    let [kept] = left.try_into().expect("the directory stays");
+    let said = format!(
+        "could not remove the run's temporary directory {}",
+        project.tmp.join(&kept).display()
+    );
+    assert!(stderr(&done).contains(&said), "{}", stderr(&done));
 }
