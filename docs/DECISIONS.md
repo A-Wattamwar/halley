@@ -1614,3 +1614,33 @@ unreadable inside, stays, and the CLI says so on the standard error. A process t
 that is still running when the run ends, and serves a call afterwards, makes the directory again
 for that call, with the umask's mode, and nothing removes it. A recording's own directory
 of calls (D61) is made by the shim, outside this one, and is not covered here.
+
+### D64. The provider is found by its configured base URLs, not by a word in the URL.
+
+The shim took a request for a call to the provider when it was a POST whose URL contained
+"openai", and pure mode refused name lookups of `api.openai.com` and Azure's hosts only. A
+provider reached any other way, through a gateway, a proxy or a model on localhost, was partly
+seen: a JSON POST to a URL without the word was sent in pure mode and not recorded, and a GET or
+an upload was sent whatever the URL said (#5).
+
+The provider's base URLs are now read when the shim loads, in `halley_sdk/_providers.py`:
+`OPENAI_BASE_URL`, and the URLs in `HALLEY_PROVIDER_BASE_URLS`, which the CLI sets from
+`shim.base_urls` in `halley.config.json`. `api.openai.com` and the hosts under
+`openai.azure.com` stay, by host. A request is under a base when its scheme, host and port are
+the base's and its path is the base's or below it. Under one, every request is recorded or
+replayed as one to `api.openai.com` was: a JSON POST is matched, anything else is a miss in pure
+mode and is reported as not recorded in record mode. In pure mode a name lookup of a base's host
+is refused for the base's port only: matching the host alone was tried while writing #2, and
+with a base on localhost it refused every other connection to localhost.
+
+The old guess stays for a JSON POST only: one whose URL contains "openai" is still taken for a
+call, so that a base URL given in code, `OpenAI(base_url=...)`, which no environment shows,
+keeps the behaviour it had. Set aside: dropping the guess. That would send such calls in pure
+mode, which the guess stopped, and the issue asked for a configured base, not for fewer calls
+seen. Also set aside: reading the base URL from the OpenAI client object. It is made by the
+agent, after the shim loads, and the shim sees only the requests it sends.
+
+**Tradeoff:** a base URL given in code without "openai" in it is still not seen; it has to be
+named in `shim.base_urls` too. A base's host is refused at name lookup for its port, so an
+unpatched library that reaches another service on that same host and port is refused as well.
+`AZURE_OPENAI_ENDPOINT` is not read: Azure's hosts are taken by name already.

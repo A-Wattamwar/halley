@@ -351,21 +351,34 @@ float exponent format in the Python canonicalizer to match Rust's output
 The Python shim replaces `send` on the sync and async clients of httpx and
 httpx2. A cassette holds JSON POSTs only.
 
-In pure mode nothing is sent to a provider host: `api.openai.com`, or a host
-under `openai.azure.com`.
+The provider is reached at `api.openai.com`, at a host under
+`openai.azure.com`, or under a base URL that is configured: `OPENAI_BASE_URL`,
+which the OpenAI SDK reads too, and the URLs in `shim.base_urls` in
+`halley.config.json`, which the CLI passes on as `HALLEY_PROVIDER_BASE_URLS`. A
+request is under a base URL when its scheme, host and port are the base's and
+its path is the base's path or below it. A base on `localhost:8080` takes in
+nothing on another port, and nothing outside its path.
+
+A JSON POST whose URL contains "openai" is taken for a call to the provider
+too, wherever it goes, as before base URLs could be configured: a base URL
+given in code, `OpenAI(base_url=...)`, is in no environment. Only a JSON POST
+is taken so.
+
+In pure mode nothing is sent to the provider.
 
 - A request through a patched client that the cassette cannot answer is a miss
   and ends the run with exit 78. That includes a GET, such as a model listing,
   and a multipart upload.
 - A request from another HTTP library fails at name resolution, which the shim
-  refuses for those hosts. The run is then judged on its invariants. A replay
-  that served no call at all fails as `replay.calls_served`.
+  refuses for those hosts, and for a configured base's host on its port only.
+  The run is then judged on its invariants. A replay that served no call at all
+  fails as `replay.calls_served`.
 
 Pure mode does not stop:
 
-- a provider reached through any other host: a gateway, a local proxy, a custom
-  `OPENAI_BASE_URL`. There the shim recognises only JSON POSTs whose URL
-  contains "openai", and forwards the rest.
+- a provider reached under a base URL that is not configured, such as one given
+  in code. There the shim recognises only JSON POSTs whose URL contains
+  "openai", and forwards the rest.
 - a request to a literal IP address, through a proxy, from a library that
   brings its own resolver, or from code that kept its own reference to
   `socket.getaddrinfo` before the shim loaded.
