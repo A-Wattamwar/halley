@@ -407,6 +407,22 @@ def test_a_work_tree_whose_path_is_not_utf_8_is_refused_as_any_other(tmp_path, m
     assert list(tree.iterdir()) == []
 
 
+def test_git_is_given_a_variable_that_was_set_past_os_environ(tmp_path, home, monkeypatch):
+    # `os.putenv` sets a variable for the processes this one starts, and `os.environ` does not
+    # show it. Here it tells the caller's git to pass over a `~/.gitconfig` that ignores every path.
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    tree.mkdir()
+    _a_configuration_that_ignores_everything(tmp_path, home / ".gitconfig")
+    _stand_in(monkeypatch, tmp_path / "elsewhere", GIT_DIR=other / ".git", GIT_WORK_TREE=tree)
+    os.putenv("GIT_CONFIG_GLOBAL", os.devnull)
+    try:
+        with pytest.raises(InsideWorkTree, match="git does not ignore it"):
+            _make(tree / "sessions")
+    finally:
+        os.unsetenv("GIT_CONFIG_GLOBAL")
+    assert list(tree.iterdir()) == []
+
+
 def test_a_cassette_outside_the_work_tree_the_environment_names_is_made(tmp_path, monkeypatch):
     other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
     _stand_in(monkeypatch, tree, GIT_DIR=other / ".git", GIT_WORK_TREE=tree)
