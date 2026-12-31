@@ -143,13 +143,13 @@ _ending: SystemExit | None = None
 _irreversible_tools: set[str] = set()
 
 
-# The provider's base URLs, read when the shim loads (see `_providers`).
-_provider: _providers.Providers = _providers.load({})
+# The provider's base URLs, read again when the environment's text for them changes.
+_provider = _providers.Current()
 
 
 def _to_provider(request: Any) -> bool:
     """Whether a request goes to the provider: its URL is under one of the provider's base URLs."""
-    return _provider.takes(request.url)
+    return _provider.get().takes(request.url)
 
 
 def _parse_request_body(request: Any) -> dict | None:
@@ -447,7 +447,7 @@ def _guarded_getaddrinfo(host: Any, *args, **kwargs) -> Any:
     the run ends as a miss. A lookup of the provider's host therefore comes from an HTTP library
     the shim does not patch. A configured base URL's host is refused for its port only.
     """
-    if _provider.resolves(host, args[0] if args else kwargs.get("port")):
+    if _provider.get().resolves(host, args[0] if args else kwargs.get("port")):
         name = host.decode("ascii", "replace") if isinstance(host, bytes) else host
         _blocked.append(name)
         raise socket.gaierror(
@@ -464,13 +464,11 @@ def patch(cassette_path: str, mode: str = "pure") -> None:
     """Activate REPLAY mode (pure or hybrid) with the given cassette."""
     global _originals, _cassette, _mode, _call_index, _patched
     global _served, _live_calls, _miss_errors, _written, _irreversible_tools
-    global _original_getaddrinfo, _blocked, _provider
+    global _original_getaddrinfo, _blocked
 
     if _patched:
         return
 
-    _provider = _providers.load()
-    _providers.report(_provider)
     _cassette = Cassette(cassette_path)
     _mode = mode
     _originals = _http.patch_send(_replay_send, _replay_send_async)
@@ -497,6 +495,8 @@ def patch(cassette_path: str, mode: str = "pure") -> None:
     _patched = True
 
     atexit.register(_on_exit)
+    # After patching: a report that cannot be printed must not leave the agent unpatched.
+    _provider.get()
     print(
         f"[halley-shim] REPLAY mode={mode} active "
         f"(cassette={_cassette.slug}, {len(_cassette.observations)} observations"

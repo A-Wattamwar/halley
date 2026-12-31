@@ -1623,24 +1623,36 @@ provider reached any other way, through a gateway, a proxy or a model on localho
 seen: a JSON POST to a URL without the word was sent in pure mode and not recorded, and a GET or
 an upload was sent whatever the URL said (#5).
 
-The provider's base URLs are now read when the shim loads, in `halley_sdk/_providers.py`:
-`OPENAI_BASE_URL`, and the URLs in `HALLEY_PROVIDER_BASE_URLS`, which the CLI sets from
-`shim.base_urls` in `halley.config.json`. `api.openai.com` and the hosts under
-`openai.azure.com` stay, by host. A request is under a base when its scheme, host and port are
-the base's and its path is the base's or below it. Under one, every request is recorded or
-replayed as one to `api.openai.com` was: a JSON POST is matched, anything else is a miss in pure
-mode and is reported as not recorded in record mode. In pure mode a name lookup of a base's host
-is refused for the base's port only: matching the host alone was tried while writing #2, and
-with a base on localhost it refused every other connection to localhost.
+The provider's base URLs are now read in `halley_sdk/_providers.py`, from `OPENAI_BASE_URL`,
+`AZURE_OPENAI_ENDPOINT`, and the URLs in `HALLEY_PROVIDER_BASE_URLS`, which the CLI sets from
+`shim.base_urls` in `halley.config.json`. They are read again whenever the text of the three
+variables changes, so a base the agent sets after the shim has loaded, as `load_dotenv()` does,
+counts. `api.openai.com` and the hosts under `openai.azure.com` stay, by host. A base is read
+with httpx's own `URL` where httpx or httpx2 is installed, so that it comes out as the request
+does: a host that is not ASCII in its IDNA form, a path with its escapes, `..` resolved. A
+request is under a base when its scheme, host and port are the base's and its path is the base's
+or below it. Under one, a JSON POST is matched, and anything else is a miss in pure mode and is
+reported as not recorded in record mode.
+
+In pure mode a name lookup is refused for a configured base's host and port only when the base
+has no path. A lookup does not say which path it is for, and a base under `/v1` shares its host
+and port with what is beside it, such as a proxy's `/health`, which a patched client has to
+reach. Matching the host alone was tried while writing #2, the issue says, and with a base on
+localhost it refused every other connection to localhost; the port is matched for that reason.
 
 The old guess stays for a JSON POST only: one whose URL contains "openai" is still taken for a
 call, so that a base URL given in code, `OpenAI(base_url=...)`, which no environment shows,
 keeps the behaviour it had. Set aside: dropping the guess. That would send such calls in pure
-mode, which the guess stopped, and the issue asked for a configured base, not for fewer calls
-seen. Also set aside: reading the base URL from the OpenAI client object. It is made by the
-agent, after the shim loads, and the shim sees only the requests it sends.
+mode, which the guess stopped. Also set aside: reading the base URL from the OpenAI client
+object. It is made by the agent, after the shim loads, and the shim sees only the requests it
+sends.
+
+The shim's lines about base URLs are printed after the HTTP clients are patched, and a line that
+cannot be printed, on a closed standard output, is left out. Neither may leave the agent
+unpatched or fail one of its calls.
 
 **Tradeoff:** a base URL given in code without "openai" in it is still not seen; it has to be
-named in `shim.base_urls` too. A base's host is refused at name lookup for its port, so an
-unpatched library that reaches another service on that same host and port is refused as well.
-`AZURE_OPENAI_ENDPOINT` is not read: Azure's hosts are taken by name already.
+named in `shim.base_urls` too. An unpatched HTTP library that reaches a configured base with a
+path is not refused at name lookup, as before this change. A base with no path refuses lookups
+of its host for its port, so another service on that host and port is refused for an unpatched
+library too.

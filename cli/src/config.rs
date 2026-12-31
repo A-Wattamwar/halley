@@ -59,14 +59,24 @@ pub struct ShimConfig {
 
 impl ShimConfig {
     /// The value of `HALLEY_PROVIDER_BASE_URLS` for the agent: the base URLs, one per line.
-    /// A URL with white space in it would be read as two, so it is refused here.
+    ///
+    /// Each has to be one `http://` or `https://` URL with a host. One with white space or a
+    /// control character in it would be read as more than one, or not at all, so it is refused
+    /// here, before the agent starts, rather than reported by the shim while it runs.
     pub fn base_urls_env(&self) -> anyhow::Result<Option<String>> {
-        if let Some(bad) = self
-            .base_urls
-            .iter()
-            .find(|u| u.trim().is_empty() || u.trim().contains(char::is_whitespace))
-        {
-            anyhow::bail!("shim.base_urls: {bad:?} is not one URL");
+        for url in &self.base_urls {
+            let url = url.trim();
+            let lower = url.to_ascii_lowercase();
+            let rest = lower
+                .strip_prefix("http://")
+                .or_else(|| lower.strip_prefix("https://"));
+            let has_host =
+                rest.is_some_and(|r| !r.is_empty() && !r.starts_with(['/', '?', '#', ':']));
+            if !has_host || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                anyhow::bail!(
+                    "shim.base_urls: {url:?} is not one http:// or https:// URL with a host"
+                );
+            }
         }
         if self.base_urls.is_empty() {
             return Ok(None);
@@ -168,7 +178,15 @@ mod tests {
 
     #[test]
     fn a_base_url_that_is_not_one_url_is_refused() {
-        for bad in [r#""""#, r#""http://a.example/v1 http://b.example""#] {
+        for bad in [
+            r#""""#,
+            r#""http://a.example/v1 http://b.example""#,
+            r#""localhost:8080/v1""#,
+            r#""ftp://files.example/""#,
+            r#""http://""#,
+            r#""https:///v1""#,
+            r#""http://a.example/\u001fv1""#,
+        ] {
             let json = format!(
                 r#"{{"agent": {{"command": ["python"]}}, "shim": {{"provider": "openai", "base_urls": [{bad}]}}}}"#
             );

@@ -64,8 +64,8 @@ async def _original_send_async(self: Any, request: Any, **kwargs) -> Any:
     return await _originals[(_http.library_of(request), _http.ASYNC)](self, request, **kwargs)
 
 
-# The provider's base URLs, read when the shim loads (see `_providers`).
-_provider: _providers.Providers = _providers.load({})
+# The provider's base URLs, read again when the environment's text for them changes.
+_provider = _providers.Current()
 
 
 def _request_body(request: Any) -> dict | None:
@@ -74,12 +74,12 @@ def _request_body(request: Any) -> dict | None:
     A request to the provider that is not a JSON POST is sent, and the shim says it is not
     recorded: a replay will not hold it.
     """
-    to_provider = _provider.takes(request.url)
+    to_provider = _provider.get().takes(request.url)
     if not to_provider and not _providers.guessed(request.method, request.url):
         return None
     body = _http.read_json(request, "content") if request.method == "POST" else None
     if body is None and to_provider:
-        print(f"[halley-shim] {request.method} {request.url} is not a JSON POST: not recorded", flush=True)
+        _providers.say(f"[halley-shim] {request.method} {request.url} is not a JSON POST: not recorded")
     return body
 
 
@@ -243,13 +243,10 @@ def _join_recording() -> str:
 
 def patch() -> None:
     """Activate RECORD mode: monkey-patch Client.send."""
-    global _originals, _run_id, _call_index, _patched, _observations, _calls, _about, _provider
+    global _originals, _run_id, _call_index, _patched, _observations, _calls, _about
 
     if _patched:
         return
-
-    _provider = _providers.load()
-    _providers.report(_provider)
 
     _originals = _http.patch_send(_patched_send, _patched_send_async)
     _run_id = _make_run_id()
@@ -260,6 +257,8 @@ def patch() -> None:
     _patched = True
 
     atexit.register(_on_exit)
+    # After patching: a report that cannot be printed must not leave the agent unpatched.
+    _provider.get()
     print(f"[halley-shim] RECORD mode active (run_id={_run_id[:16]}...)")
 
 

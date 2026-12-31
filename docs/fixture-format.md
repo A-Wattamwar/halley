@@ -352,12 +352,16 @@ The Python shim replaces `send` on the sync and async clients of httpx and
 httpx2. A cassette holds JSON POSTs only.
 
 The provider is reached at `api.openai.com`, at a host under
-`openai.azure.com`, or under a base URL that is configured: `OPENAI_BASE_URL`,
-which the OpenAI SDK reads too, and the URLs in `shim.base_urls` in
-`halley.config.json`, which the CLI passes on as `HALLEY_PROVIDER_BASE_URLS`. A
-request is under a base URL when its scheme, host and port are the base's and
-its path is the base's path or below it. A base on `localhost:8080` takes in
-nothing on another port, and nothing outside its path.
+`openai.azure.com`, or under a base URL that is configured:
+`OPENAI_BASE_URL` and `AZURE_OPENAI_ENDPOINT`, which the OpenAI SDK reads too,
+and the URLs in `shim.base_urls` in `halley.config.json`, which the CLI passes
+on as `HALLEY_PROVIDER_BASE_URLS`. A request is under a base URL when its
+scheme, host and port are the base's and its path is the base's path or below
+it. A base on `localhost:8080/v1` takes in nothing on another port, and nothing
+outside `/v1`. A base is read as httpx reads the URL it sends to, so a host or a
+path that is not ASCII is compared as it is sent. The variables are read again
+when they change, so a base the agent sets itself, as `load_dotenv()` does,
+counts from then on.
 
 A JSON POST whose URL contains "openai" is taken for a call to the provider
 too, wherever it goes, as before base URLs could be configured: a base URL
@@ -370,15 +374,18 @@ In pure mode nothing is sent to the provider.
   and ends the run with exit 78. That includes a GET, such as a model listing,
   and a multipart upload.
 - A request from another HTTP library fails at name resolution, which the shim
-  refuses for those hosts, and for a configured base's host on its port only.
-  The run is then judged on its invariants. A replay that served no call at all
-  fails as `replay.calls_served`.
+  refuses for OpenAI's and Azure's hosts, and for the host of a configured base
+  that has no path, on its port only. The run is then judged on its invariants.
+  A replay that served no call at all fails as `replay.calls_served`.
 
 Pure mode does not stop:
 
 - a provider reached under a base URL that is not configured, such as one given
   in code. There the shim recognises only JSON POSTs whose URL contains
   "openai", and forwards the rest.
+- a request from another HTTP library to a configured base that has a path,
+  such as `/v1`. A name lookup does not say which path it is for, and what is
+  beside the base on that host and port, such as `/health`, has to be reached.
 - a request to a literal IP address, through a proxy, from a library that
   brings its own resolver, or from code that kept its own reference to
   `socket.getaddrinfo` before the shim loaded.
