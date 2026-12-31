@@ -244,13 +244,97 @@ def test_git_is_asked_about_the_cassette_and_not_the_repository_the_environment_
         _make(repo / "sessions")
 
 
-def test_a_configuration_the_environment_names_cannot_make_git_ignore_a_cassette(tmp_path, monkeypatch):
+def _a_configuration_that_ignores_everything(tmp_path, at):
+    """Write, at `at`, a git configuration whose `core.excludesFile` ignores every path."""
+    (tmp_path / "ignore-all").write_text("*\n")
+    at.write_text(f"[core]\n\texcludesFile = {tmp_path / 'ignore-all'}\n")
+
+
+def test_git_reads_the_configuration_file_the_environment_names(tmp_path, monkeypatch):
+    repo = _repository(tmp_path / "repo")
+    _a_configuration_that_ignores_everything(tmp_path, tmp_path / "gitconfig")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
+    _make(repo / "sessions")
+    assert (repo / "sessions" / ROOT).is_dir()
+
+
+def test_a_configuration_file_the_environment_tells_git_to_pass_over_is_not_read(tmp_path, home, monkeypatch):
+    # The caller's git does not read `~/.gitconfig` here, so it would add the cassette.
+    repo = _repository(tmp_path / "repo")
+    _a_configuration_that_ignores_everything(tmp_path, home / ".gitconfig")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    with pytest.raises(InsideWorkTree, match="git does not ignore it"):
+        _make(repo / "sessions")
+    assert not (repo / "sessions").exists()
+
+
+@pytest.mark.parametrize("by", ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"])
+def test_git_reads_the_configuration_the_environment_gives_as_a_command_line_would(tmp_path, monkeypatch, by):
     repo = _repository(tmp_path / "repo")
     (tmp_path / "ignore-all").write_text("*\n")
-    (tmp_path / "gitconfig").write_text(f"[core]\n\texcludesFile = {tmp_path / 'ignore-all'}\n")
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
-    with pytest.raises(InsideWorkTree):
+    if by == "GIT_CONFIG_COUNT":
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.excludesFile")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(tmp_path / "ignore-all"))
+    else:
+        # As `git -c core.excludesFile=<file>` hands it to the commands it runs.
+        monkeypatch.setenv("GIT_CONFIG_PARAMETERS", f"'core.excludesFile={tmp_path / 'ignore-all'}'")
+    _make(repo / "sessions")
+    assert (repo / "sessions" / ROOT).is_dir()
+
+
+@pytest.mark.parametrize("name", ["GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"])
+def test_a_variable_that_ties_git_to_another_repository_is_left_out(tmp_path, monkeypatch, name):
+    repo = _repository(tmp_path / "repo")
+    (repo / ".gitignore").write_text("sessions/\n")
+    monkeypatch.setenv(name, str(tmp_path / "of-another-repository"))
+    _make(repo / "sessions")
+    assert (repo / "sessions" / ROOT).is_dir()
+
+
+def test_an_index_the_environment_names_is_left_out(tmp_path, monkeypatch):
+    # Another repository's index holds a file at the cassette's own path. Git says a path with
+    # a tracked file under it is not ignored, so that index, if it were read, would refuse this.
+    repo = _repository(tmp_path / "repo")
+    (repo / ".gitignore").write_text("sessions/\n")
+    other = _repository(tmp_path / "other")
+    tracked = other / "sessions" / ROOT / "raw" / "tracked"
+    tracked.parent.mkdir(parents=True)
+    tracked.write_text("in the other index")
+    subprocess.run(["git", "-C", str(other), "add", "--force", str(tracked)], check=True)
+    monkeypatch.setenv("GIT_INDEX_FILE", str(other / ".git" / "index"))
+    _make(repo / "sessions")
+    assert (repo / "sessions" / ROOT).is_dir()
+
+
+def test_a_work_tree_the_environment_names_alone_cannot_make_git_ignore_a_cassette(tmp_path, monkeypatch):
+    # The directory above `repo` ignores everything, and the environment names it as the work tree.
+    repo = _repository(tmp_path / "repo")
+    (tmp_path / ".gitignore").write_text("*\n")
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path))
+    with pytest.raises(InsideWorkTree, match="git does not ignore it"):
         _make(repo / "sessions")
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        # `git --literal-pathspecs` sets the first for every program it starts.
+        ("GIT_LITERAL_PATHSPECS", "1"),
+        ("GIT_GLOB_PATHSPECS", "1"),
+        ("GIT_NOGLOB_PATHSPECS", "1"),
+        ("GIT_ICASE_PATHSPECS", "1"),
+        ("GIT_CEILING_DIRECTORIES", "the repository"),
+    ],
+)
+def test_a_variable_that_is_not_configuration_does_not_stop_git_from_answering(tmp_path, monkeypatch, name, value):
+    repo = _repository(tmp_path / "repo")
+    (repo / ".gitignore").write_text("sessions/\n")
+    monkeypatch.setenv(name, str(repo) if value == "the repository" else value)
+    _make(repo / "sessions")
+    # Once the directory is there, git is asked in it, below the ceiling.
+    _make(repo / "sessions")
+    assert (repo / "sessions" / ROOT).is_dir()
 
 
 def _stand_in(monkeypatch, directory, **variables) -> None:

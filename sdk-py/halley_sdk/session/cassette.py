@@ -270,13 +270,20 @@ def _git(*arguments: str, directory: Optional[Path] = None) -> Optional["subproc
 
     With a `directory`, git runs there and without the variables that begin with `GIT_`: one
     such as `GIT_DIR` makes git answer for another repository than the one the directory is
-    in. With none, git runs where the process stands, with the environment as it is.
+    in. The variables that begin with `GIT_CONFIG_` stay. They name or carry configuration
+    from outside any repository, as `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_COUNT` do, and git
+    has to read that as the caller's own git reads it. With no `directory`, git runs where
+    the process stands, with the environment as it is.
     """
     if directory is None:
         command, environment = ["git", *arguments], None
     else:
         command = ["git", "-C", str(directory), *arguments]
-        environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+        environment = {
+            name: value
+            for name, value in os.environ.items()
+            if not name.startswith("GIT_") or name.startswith("GIT_CONFIG_")
+        }
     try:
         return subprocess.run(command, env=environment, capture_output=True, text=True, check=False)
     except OSError:
@@ -290,7 +297,8 @@ def refuse_work_tree(directory: Path) -> None:
 
     One is the tree the directory itself is in: the directory, or one above it, holds a `.git`.
     Git is asked about it in the directory, and without the `GIT_*` variables of the
-    environment, which could name another repository.
+    environment, which could name another repository. The ones that name or carry
+    configuration stay, so configuration the environment gives is read.
 
     The other is looked for when `GIT_DIR` or `GIT_WORK_TREE` is set. It is the tree git works
     on where the process stands, with the environment as it is: the tree that `git add` would
