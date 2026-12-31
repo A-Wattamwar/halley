@@ -236,3 +236,41 @@ fn a_diff_whose_runner_fails_leaves_nothing() {
     assert!(stderr(&done).contains("Traceback"), "{}", stderr(&done));
     assert_eq!(project.left(), Vec::<String>::new());
 }
+
+#[test]
+fn a_bisect_that_confirms_no_bad_commit_leaves_nothing() {
+    let project = Project::new("bisect-unconfirmed", 0);
+    // A repository of two commits, and the fixture passes at both.
+    let git = |args: &[&str]| {
+        let done = Command::new("git")
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+            ])
+            .args(args)
+            .current_dir(&project.root)
+            .output()
+            .unwrap();
+        assert!(done.status.success(), "git {args:?}: {}", stderr(&done));
+    };
+    git(&["init", "--quiet"]);
+    git(&["add", "halley.config.json", "fixtures"]);
+    git(&["commit", "--quiet", "-m", "one"]);
+    git(&["commit", "--quiet", "--allow-empty", "-m", "two"]);
+    let done = project.halley(&["bisect", "empty"]);
+    assert_eq!(done.status.code(), Some(1), "{}", stderr(&done));
+    assert!(
+        stderr(&done).contains("could not confirm a single bad commit"),
+        "{}",
+        stderr(&done)
+    );
+    assert_eq!(project.left(), Vec::<String>::new());
+}
