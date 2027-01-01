@@ -287,7 +287,8 @@ A recording holds everything typed or read in the session, credentials included.
   begin with `GIT_CONFIG_`, which give git configuration, and without them. `record` writes
   only if both answers are yes. So a rule that only `git -c core.excludesFile=<file>` or a
   file named by `GIT_CONFIG_GLOBAL` gives does not let a cassette in, since a `git add` run
-  later without it would stage the cassette.
+  later without it would stage the cassette. Those variables can add a refusal and cannot
+  take one away.
 - `HALLEY_SESSIONS_DIR` has to hold an absolute path. A `~` in it is not expanded.
 - A cassette's directories are made with mode 700 and its files with 600, whatever the umask
   is, so only the user who recorded can read them.

@@ -491,6 +491,36 @@ def test_in_the_work_tree_the_environment_names_git_reads_the_configuration_it_g
     assert list(tree.iterdir()) == []
 
 
+def test_configuration_git_cannot_read_does_not_hide_the_work_tree_the_environment_names(tmp_path, monkeypatch):
+    # Git stops at a count it cannot read, so with it git names no work tree. A git without
+    # the variable names one, and would add the cassette.
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    tree.mkdir()
+    _stand_in(
+        monkeypatch, tmp_path / "elsewhere", GIT_DIR=other / ".git", GIT_WORK_TREE=tree, GIT_CONFIG_COUNT="x"
+    )
+    with pytest.raises(InsideWorkTree, match="could not say"):
+        _make(tree / "sessions")
+    assert list(tree.iterdir()) == []
+
+
+def test_a_file_only_the_callers_git_passes_over_does_not_hide_the_work_tree_the_environment_names(
+    tmp_path, home, monkeypatch
+):
+    # The other way round: `~/.gitconfig` is not a configuration file, and a git without the
+    # variable stops at it. The caller's git passes over it, names the work tree, and would
+    # add the cassette.
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    tree.mkdir()
+    (home / ".gitconfig").write_text("[core\n")
+    _stand_in(
+        monkeypatch, tmp_path / "elsewhere", GIT_DIR=other / ".git", GIT_WORK_TREE=tree, GIT_CONFIG_GLOBAL=os.devnull
+    )
+    with pytest.raises(InsideWorkTree, match=WITH):
+        _make(tree / "sessions")
+    assert list(tree.iterdir()) == []
+
+
 def test_git_is_given_a_variable_that_was_set_past_os_environ(tmp_path, home, monkeypatch):
     # `os.putenv` sets a variable for the processes this one starts, and `os.environ` does not
     # show it. Here it tells the caller's git to pass over a `~/.gitconfig` that ignores every path.

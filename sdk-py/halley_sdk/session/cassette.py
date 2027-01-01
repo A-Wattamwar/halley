@@ -317,10 +317,11 @@ def refuse_work_tree(directory: Path) -> None:
     twice: with the variables of the environment that begin with `GIT_CONFIG_`, which give it
     configuration, and without them. The first is what the caller's git reads. The second is
     what a git reads that is run later without them, as from another shell, or without a `-c`
-    option. Where git cannot be run, or cannot answer, a directory under a `.git` is refused.
-    So for the tree the directory is in, the `GIT_CONFIG_` variables can add a refusal and
-    cannot take one away. Nor can any other `GIT_` variable there, since git is asked about
-    that tree without them.
+    option. The second tree is asked for both ways too. Where git cannot be run, or cannot
+    answer, a directory under a `.git` is refused. So the `GIT_CONFIG_` variables can add a
+    refusal and cannot take one away. Nor can any other `GIT_` variable take away a refusal
+    that comes from the tree the directory is in, since git is asked about that tree without
+    them.
 
     A work tree that only a repository somewhere else names, by its `core.worktree` or by a
     `--work-tree` option, shows in neither way and is not refused.
@@ -330,11 +331,14 @@ def refuse_work_tree(directory: Path) -> None:
     if any((path / ".git").exists() for path in (existing, *existing.parents)):
         _refuse_unless_ignored(directory, asked_in=existing)
     if "GIT_DIR" in os.environ or "GIT_WORK_TREE" in os.environ:
-        top = _git("rev-parse", "--show-toplevel")
-        if top is not None and top.returncode == 0:
-            tree = Path(os.fsdecode(top.stdout).rstrip("\n")).resolve()
-            if tree == directory or tree in directory.parents:
-                _refuse_unless_ignored(directory, asked_in=None)
+        tops = [_git("rev-parse", "--show-toplevel", configuration=configuration) for configuration in (True, False)]
+        trees = {
+            Path(os.fsdecode(top.stdout).rstrip("\n")).resolve()
+            for top in tops
+            if top is not None and top.returncode == 0
+        }
+        if any(tree == directory or tree in directory.parents for tree in trees):
+            _refuse_unless_ignored(directory, asked_in=None)
 
 
 def _refuse_unless_ignored(directory: Path, asked_in: Optional[Path]) -> None:
