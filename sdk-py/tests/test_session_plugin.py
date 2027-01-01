@@ -445,19 +445,29 @@ def test_a_mapping_that_is_not_a_dict_is_taken():
 
 
 @pytest.mark.parametrize(
-    "given",
+    "given, says",
     [
-        {"growing": {}, "rewritten": {}},
-        {},
-        SimpleNamespace(growing={}),
-        SimpleNamespace(rewritten={}),
-        SimpleNamespace(growing=SimpleNamespace(items=lambda: []), rewritten={}),
+        # The keys are there, and Halley reads attributes.
+        ({"growing": {}, "rewritten": {}}, "is a dict, and `growing` is read as an attribute of what is given, not as a key"),
+        ({}, "is a dict, and `growing` is read as an attribute"),
+        (SimpleNamespace(growing={}), "has no attribute `rewritten`"),
+        (SimpleNamespace(rewritten={}), "has no attribute `growing`"),
+        (SimpleNamespace(growing=None, rewritten={}), "has an attribute `growing` that is a NoneType, not a mapping"),
+        (
+            SimpleNamespace(growing=[("log.jsonl", "/store/log.jsonl")], rewritten={}),
+            "has an attribute `growing` that is a list, not a mapping",
+        ),
+        (
+            SimpleNamespace(growing=SimpleNamespace(items=lambda: []), rewritten={}),
+            "has an attribute `growing` that is a SimpleNamespace, not a mapping",
+        ),
     ],
 )
-def test_what_does_not_hold_both_kinds_of_files_is_refused(given):
-    with pytest.raises(PluginError, match="has no mapping") as refused:
+def test_what_does_not_hold_both_kinds_of_files_is_refused_and_the_refusal_says_what_it_holds(given, says):
+    with pytest.raises(PluginError) as refused:
         _plugin(session_files=lambda session_id: given).session_files(SESSION)
 
+    assert f"what the plugin for 'harness-a' gave as a session's files {says}" in str(refused.value)
     assert "could not" not in str(refused.value)
 
 

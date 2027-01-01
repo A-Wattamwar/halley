@@ -41,11 +41,14 @@ import os
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Tuple, Union
 
 from .cassette import CassetteError, _file_name
 
 GROUP = "halley.session_plugins"
+
+# What `getattr` gives for an attribute that is not there.
+_ABSENT = object()
 
 
 class PluginError(Exception):
@@ -177,12 +180,10 @@ class Plugin:
             rewritten={str(name): path for name, path in kinds["rewritten"].items()},
         )
 
-    def _files(self, pairs: Optional[List[Tuple[Any, Any]]], kind: str) -> Dict[PurePosixPath, Path]:
+    def _files(self, pairs: Union[List[Tuple[Any, Any]], str], kind: str) -> Dict[PurePosixPath, Path]:
         """One kind of the files a plugin gave: each path, by the name the cassette will keep it under."""
-        if pairs is None:
-            raise PluginError(
-                f"what the plugin for {self.harness!r} gave as a session's files has no mapping `{kind}`"
-            )
+        if isinstance(pairs, str):
+            raise PluginError(f"what the plugin for {self.harness!r} gave as a session's files {pairs}")
         checked: Dict[PurePosixPath, Path] = {}
         for name, where in pairs:
             try:
@@ -217,13 +218,21 @@ class Plugin:
                 )
 
 
-def _read(given: Any, kind: str) -> Optional[List[Tuple[Any, Any]]]:
+def _read(given: Any, kind: str) -> Union[List[Tuple[Any, Any]], str]:
     """One kind of the files as a plugin gave them: each name and where it is said to be.
 
-    None if what was given has no such mapping. A path-like object is given as what it stands for.
-    What reading the plugin's answer raises is the caller's to turn into a `PluginError`.
+    If what was given has no such mapping, a few words that say what it has in its place, for
+    the plugin's author. A path-like object is given as what it stands for. What reading the
+    plugin's answer raises is the caller's to turn into a `PluginError`.
     """
-    files = getattr(given, kind, None)
-    if not isinstance(files, Mapping):
-        return None
-    return [(name, os.fspath(where) if isinstance(where, os.PathLike) else where) for name, where in files.items()]
+    files = getattr(given, kind, _ABSENT)
+    if isinstance(files, Mapping):
+        return [(name, os.fspath(where) if isinstance(where, os.PathLike) else where) for name, where in files.items()]
+    if isinstance(given, Mapping):
+        return (
+            f"is a {type(given).__name__}, and `{kind}` is read as an attribute of what is given, not as a key. "
+            f"An object such as `types.SimpleNamespace({kind}=...)` has the attribute"
+        )
+    if files is _ABSENT:
+        return f"has no attribute `{kind}`"
+    return f"has an attribute `{kind}` that is a {type(files).__name__}, not a mapping"
