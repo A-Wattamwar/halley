@@ -416,7 +416,9 @@ def test_a_work_tree_the_environment_names_alone_cannot_make_git_ignore_a_casset
 def test_a_variable_that_is_not_configuration_does_not_stop_git_from_answering(tmp_path, monkeypatch, name, value):
     repo = _repository(tmp_path / "repo")
     (repo / ".gitignore").write_text("sessions/\n")
-    monkeypatch.setenv(name, str(repo) if value == "the repository" else value)
+    # The process stands in the repository. None of these makes the check ask git there with
+    # the environment as it is, where each of the first four stops git from answering.
+    _stand_in(monkeypatch, repo, **{name: repo if value == "the repository" else value})
     _make(repo / "sessions")
     # Once the directory is there, git is asked in it, below the ceiling.
     _make(repo / "sessions")
