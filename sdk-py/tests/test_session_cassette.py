@@ -11,12 +11,13 @@ import stat
 import subprocess
 import sys
 import time
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
 
 from halley_sdk.session import cassette
-from halley_sdk.session.cassette import Added, Cassette, CassetteError, InsideWorkTree
+from halley_sdk.session.cassette import Added, Cassette, CassetteBusy, CassetteError, InsideWorkTree
 
 ROOT = "0b7f6a52-1c3e-4d8a-9f60-2e5d7c8b9a10"
 
@@ -533,6 +534,87 @@ def test_the_cassette_is_free_again_after_a_writer_fails(tmp_path):
         with Cassette(tmp_path, ROOT).writing():
             raise RuntimeError("the writer fails")
     assert not _held(tmp_path / ROOT)
+
+
+def test_a_writer_that_will_not_wait_for_ever_gives_up_on_a_held_cassette(tmp_path, monkeypatch):
+    held = Cassette(tmp_path / "sessions", ROOT)
+    asked = []
+    monkeypatch.setattr(cassette, "sleep", asked.append)
+    with held.writing():
+        started = time.monotonic()
+        with pytest.raises(CassetteBusy, match="still was after 0.2 seconds"):
+            with held.writing(wait=0.2):
+                pytest.fail("the second writer was given the cassette while the first held it")
+        assert 0.2 <= time.monotonic() - started < 2
+    # It asked again between its first try and its last, and did not sleep the whole wait at once.
+    assert asked and set(asked) == {0.05}
+
+
+def test_a_writer_that_will_not_wait_at_all_tries_once(tmp_path, monkeypatch):
+    held = Cassette(tmp_path / "sessions", ROOT)
+    monkeypatch.setattr(cassette, "sleep", lambda seconds: pytest.fail("it slept"))
+    with held.writing():
+        # A caller that catches the cassette's errors catches this one.
+        with pytest.raises(CassetteError) as refused:
+            with held.writing(wait=0):
+                pass
+    assert type(refused.value) is CassetteBusy
+
+
+def test_a_writer_that_waited_holds_the_cassette_against_another_that_waits(tmp_path):
+    held = Cassette(tmp_path / "sessions", ROOT)
+    with held.writing(wait=1):
+        with pytest.raises(CassetteBusy):
+            with held.writing(wait=0):
+                pass
+
+
+def test_a_writer_gives_up_once_the_wait_has_passed_and_not_later(tmp_path, monkeypatch):
+    # The clock is the test's own: it moves only as the writer sleeps, a quarter of a second
+    # at a time, which a float holds exactly.
+    held = Cassette(tmp_path / "sessions", ROOT)
+    now, slept = [0.0], []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(cassette, "monotonic", lambda: now[0])
+    monkeypatch.setattr(cassette, "sleep", sleep)
+    monkeypatch.setattr(cassette, "_LOCK_PAUSE", 0.25)
+    with held.writing():
+        with pytest.raises(CassetteBusy):
+            with held.writing(wait=1):
+                pass
+    assert slept == [0.25, 0.25, 0.25, 0.25]
+
+
+@pytest.mark.parametrize("wait", [float("nan"), float("inf"), -1, "5", True, 10**400, Decimal("1")])
+def test_a_wait_that_is_not_a_number_of_seconds_is_refused_before_anything_is_made(tmp_path, wait):
+    held = Cassette(tmp_path / "sessions", ROOT)
+    with pytest.raises(CassetteError, match="is not an int or a float of seconds"):
+        with held.writing(wait=wait):
+            pass
+    assert not (tmp_path / "sessions").exists()
+
+
+def test_a_writer_that_would_give_up_is_given_a_cassette_that_is_free(tmp_path):
+    held = Cassette(tmp_path / "sessions", ROOT)
+    with held.writing(wait=0) as writer:
+        assert writer.cassette is held
+    with held.writing(wait=5):
+        pass
+
+
+def test_a_writer_that_gave_up_changes_nothing_of_the_first(tmp_path):
+    held = Cassette(tmp_path / "sessions", ROOT)
+    with held.writing() as writer:
+        with writer.scratch() as work:
+            (work / "being-made").write_text("by the first")
+            with pytest.raises(CassetteBusy):
+                with held.writing(wait=0):
+                    pass
+            assert (work / "being-made").read_text() == "by the first"
 
 
 @pytest.mark.parametrize("mask", [0o000, 0o777])
