@@ -71,7 +71,9 @@ def _entry_points() -> List[Tuple[str, str, str]]:
     """Each plugin entry point installed: the harness, what it names, and the package it is of.
 
     Raises `PluginError` if the entry points of the installed packages cannot be read. One
-    package whose entry points are not written as they should be can stop the read for all.
+    package whose entry points are not written as they should be can stop the read for all,
+    and which packages do is for Python to say: up to 3.14 a value such as `some tool:main`
+    is read, and 3.15 refuses it. The refusal names the packages.
     """
     found = []
     try:
@@ -84,9 +86,27 @@ def _entry_points() -> List[Tuple[str, str, str]]:
             found.append((entry.name, entry.value, package or "an unnamed package"))
     except Exception as error:
         raise PluginError(
-            f"the entry points of the packages installed in this Python could not be read: {error!r}"
+            f"the entry points of the packages installed in this Python could not be read: {error!r}.{_unreadable()}"
         ) from error
     return found
+
+
+def _unreadable() -> str:
+    """A sentence that names the installed packages whose entry points cannot be read, or nothing."""
+    packages = set()
+    try:
+        for distribution in metadata.distributions():
+            try:
+                distribution.entry_points
+            except Exception:
+                try:
+                    package = distribution.name
+                except Exception:
+                    package = None
+                packages.add(package or "an unnamed package")
+    except Exception:
+        return ""
+    return f" The packages whose entry points cannot be read: {', '.join(sorted(packages))}." if packages else ""
 
 
 def installed() -> List[str]:

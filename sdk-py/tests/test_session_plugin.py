@@ -208,13 +208,29 @@ def test_a_package_that_gives_no_name_is_called_unnamed(install, metadata):
     "entry_points",
     [b"[halley.session_plugins]\na line with no equals sign\n", b"[halley.session_plugins]\nharness-q = \xff\xfe\n"],
 )
-def test_entry_points_that_cannot_be_read_are_a_refusal(install, entry_points):
+def test_entry_points_that_cannot_be_read_are_a_refusal_that_names_the_package(install, entry_points):
     install("pkg-q", entry_points)
 
-    with pytest.raises(PluginError, match="the entry points of the packages installed in this Python could not be read"):
+    with pytest.raises(PluginError) as refused:
         plugin.find("harness-q")
+    assert "the entry points of the packages installed in this Python could not be read" in str(refused.value)
+    assert str(refused.value).endswith(" The packages whose entry points cannot be read: pkg-q.")
     with pytest.raises(PluginError, match="could not be read"):
         plugin.installed()
+
+
+def test_an_entry_point_of_another_kind_that_python_refuses_stops_the_read_and_is_named(install):
+    # Up to Python 3.14 this value is read as it is. Python 3.15 checks a value when it reads
+    # it, and the read of every package's entry points stops at this one.
+    install("pkg-good", {"harness-good": "plugin_mod_good:Plugin"}, {"plugin_mod_good": PLUGIN})
+    install("pkg-odd", b"[console_scripts]\nsome-tool = some tool:main\n")
+
+    if sys.version_info < (3, 15):
+        assert plugin.find("harness-good").harness == "harness-good"
+    else:
+        with pytest.raises(PluginError) as refused:
+            plugin.find("harness-good")
+        assert str(refused.value).endswith(" The packages whose entry points cannot be read: pkg-odd.")
 
 
 def test_an_entry_point_that_does_not_name_an_object_is_refused(install):
