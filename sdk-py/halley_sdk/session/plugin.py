@@ -34,6 +34,11 @@ relative path, and a path absolute. And a session's files are laid out for the a
 one directory, each under its own name, so no two of them may have one name, and none may
 have a name that another has as a directory above it. That holds across the two kinds.
 
+Names are compared as they are written. Two that differ only in case, or only in the Unicode
+form of a letter, as `é` in one code point and in two, are two names here and are not
+refused. On a file system that takes such a pair for one path they are one file in the
+cassette, which is a limit of the cassette and is for `record` to say.
+
 No harness is known here. Stdlib only.
 """
 
@@ -41,11 +46,14 @@ import os
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path, PurePosixPath
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Tuple, Union
 
 from .cassette import CassetteError, _file_name
 
 GROUP = "halley.session_plugins"
+
+# What `getattr` gives for an attribute that is not there.
+_ABSENT = object()
 
 
 class PluginError(Exception):
@@ -68,7 +76,9 @@ def _entry_points() -> List[Tuple[str, str, str]]:
     """Each plugin entry point installed: the harness, what it names, and the package it is of.
 
     Raises `PluginError` if the entry points of the installed packages cannot be read. One
-    package whose entry points are not written as they should be can stop the read for all.
+    package whose entry points are not written as they should be can stop the read for all,
+    and which packages do is for Python to say: up to 3.14 a value such as `some tool:main`
+    is read, and 3.15 refuses it. The refusal names the packages.
     """
     found = []
     try:
@@ -81,9 +91,27 @@ def _entry_points() -> List[Tuple[str, str, str]]:
             found.append((entry.name, entry.value, package or "an unnamed package"))
     except Exception as error:
         raise PluginError(
-            f"the entry points of the packages installed in this Python could not be read: {error!r}"
+            f"the entry points of the packages installed in this Python could not be read: {error!r}.{_unreadable()}"
         ) from error
     return found
+
+
+def _unreadable() -> str:
+    """A sentence that names the installed packages whose entry points cannot be read, or nothing."""
+    packages = set()
+    try:
+        for distribution in metadata.distributions():
+            try:
+                distribution.entry_points
+            except Exception:
+                try:
+                    package = distribution.name
+                except Exception:
+                    package = None
+                packages.add(package or "an unnamed package")
+    except Exception:
+        return ""
+    return f" The packages whose entry points cannot be read: {', '.join(sorted(packages))}." if packages else ""
 
 
 def installed() -> List[str]:
@@ -177,12 +205,10 @@ class Plugin:
             rewritten={str(name): path for name, path in kinds["rewritten"].items()},
         )
 
-    def _files(self, pairs: Optional[List[Tuple[Any, Any]]], kind: str) -> Dict[PurePosixPath, Path]:
+    def _files(self, pairs: Union[List[Tuple[Any, Any]], str], kind: str) -> Dict[PurePosixPath, Path]:
         """One kind of the files a plugin gave: each path, by the name the cassette will keep it under."""
-        if pairs is None:
-            raise PluginError(
-                f"what the plugin for {self.harness!r} gave as a session's files has no mapping `{kind}`"
-            )
+        if isinstance(pairs, str):
+            raise PluginError(f"what the plugin for {self.harness!r} gave as a session's files {pairs}")
         checked: Dict[PurePosixPath, Path] = {}
         for name, where in pairs:
             try:
@@ -217,13 +243,21 @@ class Plugin:
                 )
 
 
-def _read(given: Any, kind: str) -> Optional[List[Tuple[Any, Any]]]:
+def _read(given: Any, kind: str) -> Union[List[Tuple[Any, Any]], str]:
     """One kind of the files as a plugin gave them: each name and where it is said to be.
 
-    None if what was given has no such mapping. A path-like object is given as what it stands for.
-    What reading the plugin's answer raises is the caller's to turn into a `PluginError`.
+    If what was given has no such mapping, a few words that say what it has in its place, for
+    the plugin's author. A path-like object is given as what it stands for. What reading the
+    plugin's answer raises is the caller's to turn into a `PluginError`.
     """
-    files = getattr(given, kind, None)
-    if not isinstance(files, Mapping):
-        return None
-    return [(name, os.fspath(where) if isinstance(where, os.PathLike) else where) for name, where in files.items()]
+    files = getattr(given, kind, _ABSENT)
+    if isinstance(files, Mapping):
+        return [(name, os.fspath(where) if isinstance(where, os.PathLike) else where) for name, where in files.items()]
+    if isinstance(given, Mapping):
+        return (
+            f"is a {type(given).__name__}, and `{kind}` is read as an attribute of what is given, not as a key. "
+            f"An object such as `types.SimpleNamespace({kind}=...)` has the attribute"
+        )
+    if files is _ABSENT:
+        return f"has no attribute `{kind}`"
+    return f"has an attribute `{kind}` that is a {type(files).__name__}, not a mapping"

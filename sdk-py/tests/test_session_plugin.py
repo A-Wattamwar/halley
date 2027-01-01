@@ -6,6 +6,7 @@ A plugin is installed for a test as a package is: a directory on `sys.path` with
 """
 
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -77,6 +78,9 @@ def install(tmp_path, monkeypatch):
         sys.modules.pop(module, None)
 
 
+PAGE = Path(__file__).resolve().parents[2] / "docs" / "session-cassettes.md"
+
+
 def _plugin(session_files=None, adapter=None):
     """A `Plugin` around an object with the methods given."""
     made = SimpleNamespace()
@@ -141,7 +145,7 @@ def test_a_harness_with_no_plugin_is_refused_and_the_installed_ones_are_named(in
     assert "halley.session_plugins" in str(refused.value)
 
 
-@pytest.mark.parametrize("asked", ["h-case", "h-sep", "H_Sep", "H-Cas", "h"])
+@pytest.mark.parametrize("asked", ["h-case", "h-sep", "H_Sep", "H-Cas", "h", " H-Case", "H-Case "])
 def test_a_harness_is_matched_by_its_name_as_it_is_written(install, asked):
     install("pkg-n", {"H-Case": "plugin_mod_n:Plugin", "h_sep": "plugin_mod_n:Plugin"}, {"plugin_mod_n": PLUGIN})
 
@@ -149,6 +153,15 @@ def test_a_harness_is_matched_by_its_name_as_it_is_written(install, asked):
         plugin.find(asked)
 
     assert plugin.find("H-Case").harness == "H-Case"
+
+
+def test_a_name_in_another_group_of_entry_points_is_not_a_plugin(install):
+    # As a package has it that gives an `atif` adapter under the harness's name, and no plugin.
+    install("pkg-other-group", b"[atif.adapters]\nharness-o = plugin_mod_o:Plugin\n", {"plugin_mod_o": PLUGIN})
+
+    with pytest.raises(PluginError, match="no plugin for the harness 'harness-o'"):
+        plugin.find("harness-o")
+    assert "harness-o" not in plugin.installed()
 
 
 def test_with_no_plugin_installed_the_refusal_says_so(monkeypatch):
@@ -204,13 +217,29 @@ def test_a_package_that_gives_no_name_is_called_unnamed(install, metadata):
     "entry_points",
     [b"[halley.session_plugins]\na line with no equals sign\n", b"[halley.session_plugins]\nharness-q = \xff\xfe\n"],
 )
-def test_entry_points_that_cannot_be_read_are_a_refusal(install, entry_points):
+def test_entry_points_that_cannot_be_read_are_a_refusal_that_names_the_package(install, entry_points):
     install("pkg-q", entry_points)
 
-    with pytest.raises(PluginError, match="the entry points of the packages installed in this Python could not be read"):
+    with pytest.raises(PluginError) as refused:
         plugin.find("harness-q")
+    assert "the entry points of the packages installed in this Python could not be read" in str(refused.value)
+    assert str(refused.value).endswith(" The packages whose entry points cannot be read: pkg-q.")
     with pytest.raises(PluginError, match="could not be read"):
         plugin.installed()
+
+
+def test_an_entry_point_of_another_kind_that_python_refuses_stops_the_read_and_is_named(install):
+    # Up to Python 3.14 this value is read as it is. Python 3.15 checks a value when it reads
+    # it, and the read of every package's entry points stops at this one.
+    install("pkg-good", {"harness-good": "plugin_mod_good:Plugin"}, {"plugin_mod_good": PLUGIN})
+    install("pkg-odd", b"[console_scripts]\nsome-tool = some tool:main\n")
+
+    if sys.version_info < (3, 15):
+        assert plugin.find("harness-good").harness == "harness-good"
+    else:
+        with pytest.raises(PluginError) as refused:
+            plugin.find("harness-good")
+        assert str(refused.value).endswith(" The packages whose entry points cannot be read: pkg-odd.")
 
 
 def test_an_entry_point_that_does_not_name_an_object_is_refused(install):
@@ -444,21 +473,62 @@ def test_a_mapping_that_is_not_a_dict_is_taken():
     assert files.session_files(SESSION).growing == {"log.jsonl": Path("/store/log.jsonl")}
 
 
+def test_the_example_plugin_on_the_design_page_is_one_halley_takes(tmp_path, monkeypatch):
+    if not PAGE.is_file():
+        pytest.skip("the design page is not beside these tests")
+    blocks = re.findall(r"```python\n(.*?)```", PAGE.read_text(), flags=re.DOTALL)
+    (example,) = [block for block in blocks if "class SomePlugin" in block]
+    names = {}
+    exec(example, names)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    directory = tmp_path / ".some-harness" / "sessions" / SESSION
+    directory.mkdir(parents=True)
+
+    found = plugin.Plugin("some-harness", names["SomePlugin"]())
+
+    files = found.session_files(SESSION)
+    assert files.growing == {"log.jsonl": directory / "log.jsonl"}
+    assert files.rewritten == {"settings.json": directory / "settings.json"}
+    with pytest.raises(NoSession):
+        found.session_files("a-session-the-harness-does-not-have")
+    assert callable(found.adapter().import_path)
+
+
 @pytest.mark.parametrize(
-    "given",
+    "given, says",
     [
-        {"growing": {}, "rewritten": {}},
-        {},
-        SimpleNamespace(growing={}),
-        SimpleNamespace(rewritten={}),
-        SimpleNamespace(growing=SimpleNamespace(items=lambda: []), rewritten={}),
+        # The keys are there, and Halley reads attributes.
+        ({"growing": {}, "rewritten": {}}, "is a dict, and `growing` is read as an attribute of what is given, not as a key"),
+        ({}, "is a dict, and `growing` is read as an attribute"),
+        (SimpleNamespace(growing={}), "has no attribute `rewritten`"),
+        (SimpleNamespace(rewritten={}), "has no attribute `growing`"),
+        (SimpleNamespace(growing=None, rewritten={}), "has an attribute `growing` that is a NoneType, not a mapping"),
+        (
+            SimpleNamespace(growing=[("log.jsonl", "/store/log.jsonl")], rewritten={}),
+            "has an attribute `growing` that is a list, not a mapping",
+        ),
+        (
+            SimpleNamespace(growing=SimpleNamespace(items=lambda: []), rewritten={}),
+            "has an attribute `growing` that is a SimpleNamespace, not a mapping",
+        ),
     ],
 )
-def test_what_does_not_hold_both_kinds_of_files_is_refused(given):
-    with pytest.raises(PluginError, match="has no mapping") as refused:
+def test_what_does_not_hold_both_kinds_of_files_is_refused_and_the_refusal_says_what_it_holds(given, says):
+    with pytest.raises(PluginError) as refused:
         _plugin(session_files=lambda session_id: given).session_files(SESSION)
 
+    assert f"what the plugin for 'harness-a' gave as a session's files {says}" in str(refused.value)
     assert "could not" not in str(refused.value)
+
+
+@pytest.mark.parametrize("one, other", [("Log.jsonl", "log.jsonl"), ("caf\u00e9.jsonl", "cafe\u0301.jsonl")])
+def test_names_that_differ_only_in_case_or_in_unicode_form_are_two_names(one, other):
+    # On a file system that takes such a pair for one path they are one file in the cassette.
+    # That is a stated limit of the cassette, and nothing here refuses them.
+    files = _gives(growing={one: "/store/a"}, rewritten={other: "/store/b"}).session_files(SESSION)
+
+    assert list(files.growing) == [one]
+    assert list(files.rewritten) == [other]
 
 
 @pytest.mark.parametrize(
