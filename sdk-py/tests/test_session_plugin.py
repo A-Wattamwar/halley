@@ -145,7 +145,7 @@ def test_a_harness_with_no_plugin_is_refused_and_the_installed_ones_are_named(in
     assert "halley.session_plugins" in str(refused.value)
 
 
-@pytest.mark.parametrize("asked", ["h-case", "h-sep", "H_Sep", "H-Cas", "h"])
+@pytest.mark.parametrize("asked", ["h-case", "h-sep", "H_Sep", "H-Cas", "h", " H-Case", "H-Case "])
 def test_a_harness_is_matched_by_its_name_as_it_is_written(install, asked):
     install("pkg-n", {"H-Case": "plugin_mod_n:Plugin", "h_sep": "plugin_mod_n:Plugin"}, {"plugin_mod_n": PLUGIN})
 
@@ -153,6 +153,15 @@ def test_a_harness_is_matched_by_its_name_as_it_is_written(install, asked):
         plugin.find(asked)
 
     assert plugin.find("H-Case").harness == "H-Case"
+
+
+def test_a_name_in_another_group_of_entry_points_is_not_a_plugin(install):
+    # As a package has it that gives an `atif` adapter under the harness's name, and no plugin.
+    install("pkg-other-group", b"[atif.adapters]\nharness-o = plugin_mod_o:Plugin\n", {"plugin_mod_o": PLUGIN})
+
+    with pytest.raises(PluginError, match="no plugin for the harness 'harness-o'"):
+        plugin.find("harness-o")
+    assert "harness-o" not in plugin.installed()
 
 
 def test_with_no_plugin_installed_the_refusal_says_so(monkeypatch):
