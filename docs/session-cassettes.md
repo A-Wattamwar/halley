@@ -355,7 +355,9 @@ or a plugin for the harness, the command stops and says which.
 
 Cassettes are kept on a file system that has hard links and tells case apart. Where names that
 differ only in case are one path, as on macOS by default, two sessions or two files of a
-session so named are taken for one, and nothing says so.
+session so named are taken for one, and nothing says so. The same holds for names that differ
+only in the Unicode form of a letter, as `é` in one code point and in two. A plugin's answer
+with such a pair of names is not refused.
 
 Today's commands do not need the SDK installed. They put its source directory on `PYTHONPATH`,
 and the two that run Python themselves use `python3` from `PATH`. They stay as they are, and

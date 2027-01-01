@@ -521,6 +521,16 @@ def test_what_does_not_hold_both_kinds_of_files_is_refused_and_the_refusal_says_
     assert "could not" not in str(refused.value)
 
 
+@pytest.mark.parametrize("one, other", [("Log.jsonl", "log.jsonl"), ("caf\u00e9.jsonl", "cafe\u0301.jsonl")])
+def test_names_that_differ_only_in_case_or_in_unicode_form_are_two_names(one, other):
+    # On a file system that takes such a pair for one path they are one file in the cassette.
+    # That is a stated limit of the cassette, and nothing here refuses them.
+    files = _gives(growing={one: "/store/a"}, rewritten={other: "/store/b"}).session_files(SESSION)
+
+    assert list(files.growing) == [one]
+    assert list(files.rewritten) == [other]
+
+
 @pytest.mark.parametrize(
     "name", ["/etc/passwd", "../log.jsonl", "runs/../../log.jsonl", "", ".", 7, "a\0b", PurePosixPath("log.jsonl")]
 )

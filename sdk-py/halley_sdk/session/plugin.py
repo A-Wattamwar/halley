@@ -34,6 +34,11 @@ relative path, and a path absolute. And a session's files are laid out for the a
 one directory, each under its own name, so no two of them may have one name, and none may
 have a name that another has as a directory above it. That holds across the two kinds.
 
+Names are compared as they are written. Two that differ only in case, or only in the Unicode
+form of a letter, as `é` in one code point and in two, are two names here and are not
+refused. On a file system that takes such a pair for one path they are one file in the
+cassette, which is a limit of the cassette and is for `record` to say.
+
 No harness is known here. Stdlib only.
 """
 
