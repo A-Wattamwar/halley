@@ -265,27 +265,37 @@ def _pause() -> None:
     sleep(_PAUSE)
 
 
-def _git(*arguments: str, directory: Optional[Path] = None) -> Optional["subprocess.CompletedProcess[str]"]:
+def _git(
+    *arguments: str, directory: Optional[Path] = None, configuration: bool = True
+) -> Optional["subprocess.CompletedProcess[bytes]"]:
     """Run git, and give None when it cannot be run.
 
     With a `directory`, git runs there and without the variables that begin with `GIT_`: one
     such as `GIT_DIR` makes git answer for another repository than the one the directory is
-    in. The variables that begin with `GIT_CONFIG_` stay. They name or carry configuration
-    from outside any repository, as `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_COUNT` do, and git
-    has to read that as the caller's own git reads it. With no `directory`, git runs where
-    the process stands, with the environment as it is.
+    in. With no `directory`, git runs where the process stands, and those variables stay.
+
+    The variables that begin with `GIT_CONFIG_` go by `configuration` and not by where git
+    runs. They name or carry configuration from outside any repository, as `GIT_CONFIG_GLOBAL`
+    and `GIT_CONFIG_COUNT` do. With `configuration` they stay, and git reads what the caller's
+    own git reads. Without it they are left out, and git reads what a git reads that was not
+    given them.
+
+    Where nothing is left out, git gets the environment of the process as it is, which can
+    hold a variable that `os.environ` does not show.
+
+    What git prints is given as bytes. It can be a path, or quote the value of a variable,
+    and neither has to be UTF-8.
     """
-    if directory is None:
-        command, environment = ["git", *arguments], None
-    else:
-        command = ["git", "-C", str(directory), *arguments]
+    command = ["git", *arguments] if directory is None else ["git", "-C", str(directory), *arguments]
+    environment = None
+    if directory is not None or not configuration:
         environment = {
             name: value
             for name, value in os.environ.items()
-            if not name.startswith("GIT_") or name.startswith("GIT_CONFIG_")
+            if not name.startswith("GIT_") or (configuration if name.startswith("GIT_CONFIG_") else directory is None)
         }
     try:
-        return subprocess.run(command, env=environment, capture_output=True, text=True, check=False)
+        return subprocess.run(command, env=environment, capture_output=True, check=False)
     except OSError:
         return None
 
@@ -297,16 +307,23 @@ def refuse_work_tree(directory: Path) -> None:
 
     One is the tree the directory itself is in: the directory, or one above it, holds a `.git`.
     Git is asked about it in the directory, and without the `GIT_*` variables of the
-    environment, which could name another repository. The ones that name or carry
-    configuration stay, so configuration the environment gives is read.
+    environment, which could name another repository.
 
-    The other is looked for when `GIT_DIR` or `GIT_WORK_TREE` is set. It is the tree git works
-    on where the process stands, with the environment as it is: the tree that `git add` would
-    add to if it were run there.
+    The other is looked for when `GIT_DIR`, `GIT_WORK_TREE` or `GIT_COMMON_DIR` is set. It is
+    the tree git works on where the process stands, with the environment as it is: the tree
+    that `git add` would add to if it were run there. `GIT_COMMON_DIR` leaves the tree as it is
+    and names another place for the repository's `info/exclude` and configuration, so git,
+    run there, can ignore less than it does without the variable.
 
-    In either tree the directory is allowed only if git says it ignores it. Where git cannot be
-    run, or cannot answer, a directory under a `.git` is refused. So `GIT_DIR` and
-    `GIT_WORK_TREE` can add a refusal and cannot take one away.
+    In either tree the directory is allowed only if git says it ignores it, and git is asked
+    twice: with the variables of the environment that begin with `GIT_CONFIG_`, which give it
+    configuration, and without them. The first is what the caller's git reads. The second is
+    what a git reads that is run later without them, as from another shell, or without a `-c`
+    option. The second tree is asked for both ways too. Where git cannot be run, or cannot
+    answer, a directory under a `.git` is refused. So the `GIT_CONFIG_` variables can add a
+    refusal and cannot take one away. Nor can any other `GIT_` variable take away a refusal
+    that comes from the tree the directory is in, since git is asked about that tree without
+    them.
 
     A work tree that only a repository somewhere else names, by its `core.worktree` or by a
     `--work-tree` option, shows in neither way and is not refused.
@@ -315,32 +332,52 @@ def refuse_work_tree(directory: Path) -> None:
     existing = next(path for path in (directory, *directory.parents) if path.is_dir())
     if any((path / ".git").exists() for path in (existing, *existing.parents)):
         _refuse_unless_ignored(directory, asked_in=existing)
-    if "GIT_DIR" in os.environ or "GIT_WORK_TREE" in os.environ:
-        top = _git("rev-parse", "--show-toplevel")
-        if top is not None and top.returncode == 0:
-            tree = Path(top.stdout.rstrip("\n")).resolve()
-            if tree == directory or tree in directory.parents:
-                _refuse_unless_ignored(directory, asked_in=None)
+    if any(name in os.environ for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
+        tops = [_git("rev-parse", "--show-toplevel", configuration=configuration) for configuration in (True, False)]
+        # Git ends the path with one newline. One before it is part of the tree's name.
+        trees = {
+            Path(os.fsdecode(top.stdout.removesuffix(b"\n"))).resolve()
+            for top in tops
+            if top is not None and top.returncode == 0
+        }
+        if any(tree == directory or tree in directory.parents for tree in trees):
+            _refuse_unless_ignored(directory, asked_in=None)
 
 
 def _refuse_unless_ignored(directory: Path, asked_in: Optional[Path]) -> None:
-    """Raise `InsideWorkTree` unless git says it ignores `directory`. `asked_in` is `_git`'s directory."""
-    # The trailing slash tells git the path is a directory. Git cannot see that for itself
-    # while the directory does not exist, and a pattern such as `sessions/` matches only one.
-    ignored = _git("check-ignore", "--quiet", "--", f"{directory}/", directory=asked_in)
-    if ignored is not None and ignored.returncode == 0:
-        return
-    if ignored is None:
-        why = "git cannot be run to say whether it is ignored"
-    elif ignored.returncode == 1:
-        why = "git does not ignore it"
-    else:
-        why = f"git could not say whether it is ignored ({ignored.stderr.strip() or f'exit {ignored.returncode}'})"
-    raise InsideWorkTree(
-        f"{directory} is inside a git work tree, and {why}. A recording holds everything typed or "
-        "read in the session. Name a directory outside the work tree with HALLEY_SESSIONS_DIR, or "
-        "have git ignore this one."
-    )
+    """Raise `InsideWorkTree` unless git says it ignores `directory`, both times it is asked.
+
+    It is asked with the `GIT_CONFIG_` variables of the environment, and then without them.
+    `asked_in` is `_git`'s directory.
+    """
+    for configuration in (True, False):
+        # The trailing slash tells git the path is a directory. Git cannot see that for itself
+        # while the directory does not exist, and a pattern such as `sessions/` matches only one.
+        ignored = _git(
+            "check-ignore", "--quiet", "--", f"{directory}/", directory=asked_in, configuration=configuration
+        )
+        if ignored is not None and ignored.returncode == 0:
+            continue
+        where = ""
+        if ignored is None:
+            why = "git cannot be run to say whether it is ignored"
+        elif ignored.returncode == 1 and configuration:
+            why = "git does not ignore it"
+        elif ignored.returncode == 1:
+            why = (
+                "git ignores it only with configuration given for this run, by a `git -c` option or a "
+                "variable that begins with GIT_CONFIG_. A `git add` that is run without it would stage "
+                "the cassette"
+            )
+            where = " by a rule in a .gitignore or in the repository's info/exclude"
+        else:
+            said = ignored.stderr.decode("utf-8", "replace").strip()
+            why = f"git could not say whether it is ignored ({said or f'exit {ignored.returncode}'})"
+        raise InsideWorkTree(
+            f"{directory} is inside a git work tree, and {why}. A recording holds everything typed or "
+            "read in the session. Name a directory outside the work tree with HALLEY_SESSIONS_DIR, or "
+            f"have git ignore this one{where}."
+        )
 
 
 class Cassette:

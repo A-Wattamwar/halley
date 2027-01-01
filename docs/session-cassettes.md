@@ -286,11 +286,20 @@ A recording holds everything typed or read in the session, credentials included.
   default directory as it does any other, since a home directory can be a work tree. Where it
   cannot ask git, it refuses a directory that has a `.git` above it.
 - The work tree is one that shows from the directory, by a `.git` in it or above it. When
-  `GIT_DIR` or `GIT_WORK_TREE` is set, it is also the tree git works on where `record` is
-  run, with those variables. A tree that only a repository somewhere else names, by its
-  `core.worktree` or a `--work-tree` option, shows in neither way and is not refused.
-  Someone who keeps a home directory in git that way has to have that repository ignore the
-  sessions directory.
+  `GIT_DIR`, `GIT_WORK_TREE` or `GIT_COMMON_DIR` is set, it is also the tree git works on
+  where `record` is run, with those variables. A tree that only a repository somewhere else
+  names, by its `core.worktree` or a `--work-tree` option, shows in neither way and is not
+  refused. Someone who keeps a home directory in git that way has to have that repository
+  ignore the sessions directory.
+- Git is asked twice whether it ignores the path: with the variables of the environment that
+  begin with `GIT_CONFIG_`, which give git configuration, and without them. `record` writes
+  only if both answers are yes. So a rule that only `git -c core.excludesFile=<file>` or a
+  file named by `GIT_CONFIG_GLOBAL` gives does not let a cassette in, since a `git add` run
+  later without it would stage the cassette. Those variables can add a refusal and cannot
+  take one away.
+- The check runs git, and git runs what its configuration names, as it does when the user
+  runs it. A program named by `core.fsmonitor` is one, whether the repository's
+  configuration, the user's or the environment's names it.
 - `HALLEY_SESSIONS_DIR` has to hold an absolute path. A `~` in it is not expanded.
 - A cassette's directories are made with mode 700 and its files with 600, whatever the umask
   is, so only the user who recorded can read them.
