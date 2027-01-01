@@ -36,6 +36,7 @@ differ only in case are taken for one, and nothing says so.
 import contextlib
 import fcntl
 import hashlib
+import math
 import os
 import re
 import shutil
@@ -45,7 +46,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from time import sleep
+from time import monotonic, sleep
 from typing import Any, BinaryIO, Callable, Iterator, List, Optional, Set, Tuple
 
 # One path component that is not hidden and cannot be taken for an option.
@@ -67,6 +68,9 @@ UNSETTLED = "unsettled"  # the file was not the same at two readings, try after 
 _TRIES = 3
 _PAUSE = 0.05
 
+# How long a writer that will not wait for ever sleeps between two tries for the lock, in seconds.
+_LOCK_PAUSE = 0.05
+
 
 @dataclass(frozen=True)
 class Added:
@@ -86,6 +90,10 @@ class CassetteError(Exception):
 
 class InsideWorkTree(CassetteError):
     """The cassette would be inside a git work tree that does not ignore it."""
+
+
+class CassetteBusy(CassetteError):
+    """Another writer held the cassette for as long as this one was willing to wait."""
 
 
 def sessions_dir() -> Path:
@@ -399,14 +407,29 @@ class Cassette:
         return sorted(str(PurePosixPath(*directory.relative_to(top).parts)) for directory in named)
 
     @contextlib.contextmanager
-    def writing(self) -> Iterator["Writer"]:
+    def writing(self, wait: Optional[float] = None) -> Iterator["Writer"]:
         """Make the cassette's directories if they are missing, and give the means to add to it.
 
         Raises `InsideWorkTree`, before it makes anything, if `refuse_work_tree` refuses the cassette.
 
         One writer at a time: a second call, from this process or another, waits until the
-        first block has ended. A call made inside its own block would wait for ever.
+        first block has ended. With no `wait` it waits for ever, and a call made inside its own
+        block would never end. With `wait`, a number of seconds, it raises `CassetteBusy` if
+        the cassette is still held when they have passed. The directories and the lock's file
+        are made before the wait, so a writer that gives up can leave those behind, empty.
+        A `wait` that is not an `int` or a `float` of seconds, zero or more and finite, is
+        refused before anything is made: `nan` would never reach its end.
         """
+        if wait is not None:
+            try:
+                usable = (
+                    isinstance(wait, (int, float)) and not isinstance(wait, bool) and math.isfinite(wait) and wait >= 0
+                )
+            except OverflowError:
+                # An `int` too large to be a `float`.
+                usable = False
+            if not usable:
+                raise CassetteError(f"a wait of {wait!r:.60} is not an int or a float of seconds from zero up")
         refuse_work_tree(self.directory)
         _make_dir(self.directory / "raw")
         _make_dir(self.directory / "blobs" / "sha256")
@@ -416,7 +439,20 @@ class Cassette:
         held = os.open(self.directory / ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             os.fchmod(held, 0o600)
-            fcntl.flock(held, fcntl.LOCK_EX)
+            if wait is None:
+                fcntl.flock(held, fcntl.LOCK_EX)
+            else:
+                until = monotonic() + wait
+                while True:
+                    try:
+                        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if monotonic() >= until:
+                            raise CassetteBusy(
+                                f"{self.directory} is held by another writer, and still was after {wait:g} seconds"
+                            ) from None
+                        sleep(_LOCK_PAUSE)
             # A writer that was killed leaves the copy it was making, or the directory it was
             # working in. No other writer is at work now, so what is here belongs to none.
             for left in self.directory.glob(".tmp-*"):

@@ -517,6 +517,19 @@ def test_the_view_holds_the_session_s_steps_in_order(held, record):
     assert atif.validate(derived.view) == []
 
 
+def test_what_deriving_gives_says_how_many_steps_the_view_holds(held, record):
+    record(PROMPT + REPLY + PROMPT_2)
+    record(PROMPT, AFTER)
+    assert _derive(held).steps == 4
+
+
+def test_a_view_with_no_step_is_made_and_said_to_hold_none(held, record):
+    record(b"")
+    derived = _derive(held)
+    assert derived.steps == 0
+    assert _steps(derived.view) == []
+
+
 def test_the_view_is_what_atif_makes_of_the_events_file(held, record):
     record(PROMPT + REPLY)
     record(PROMPT_2, session_id=AFTER)

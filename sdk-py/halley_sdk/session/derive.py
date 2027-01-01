@@ -103,12 +103,14 @@ class Derived:
     """What deriving made: the events file, the view, and what was reported while making them.
 
     `findings` are `atif` findings: the adapter's, then those of reading the events and of
-    consolidating them. None of them stopped the files from being made.
+    consolidating them. None of them stopped the files from being made. `steps` is how many
+    steps the view holds, over all its trajectories.
     """
 
     events: Path
     view: Path
     findings: Tuple[Any, ...]
+    steps: int
 
 
 def derive(writer: Writer, adapter: Any, named: Iterable[EventName] = ()) -> Derived:
@@ -163,13 +165,14 @@ def derive(writer: Writer, adapter: Any, named: Iterable[EventName] = ()) -> Der
             if gone:
                 raise EventsGone(gone)
             consolidated = atif.consolidate(document, on_finding=findings.append)
+            steps = sum(len(trajectory.steps) for trajectory in consolidated.trajectories)
             with _private(view) as file:
                 atif.dump(consolidated, file)
         except atif.AtifError as error:
             raise DeriveError(f"the view could not be made from the events: {error}") from error
         os.replace(events, cassette.directory / EVENTS)
         os.replace(view, cassette.directory / VIEW)
-    return Derived(cassette.directory / EVENTS, cassette.directory / VIEW, tuple(findings))
+    return Derived(cassette.directory / EVENTS, cassette.directory / VIEW, tuple(findings), steps)
 
 
 def _convert(adapter: Any, cassette: Cassette, session_id: str, work: Path, findings: List[Any]) -> Path:
