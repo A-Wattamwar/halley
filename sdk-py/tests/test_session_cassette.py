@@ -250,8 +250,28 @@ def _a_configuration_that_ignores_everything(tmp_path, at):
     at.write_text(f"[core]\n\texcludesFile = {tmp_path / 'ignore-all'}\n")
 
 
-def test_git_reads_the_configuration_file_the_environment_names(tmp_path, monkeypatch):
+# Git is asked twice: with the `GIT_CONFIG_` variables of the environment, and without them.
+# What the refusal says tells which answer refused.
+WITH = r"git does not ignore it\. "
+WITHOUT = "git ignores it only with configuration given for this run"
+
+
+@pytest.mark.parametrize("name", ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"])
+def test_a_configuration_file_the_environment_names_cannot_make_git_ignore_a_cassette(tmp_path, monkeypatch, name):
+    # A git that is run later without the variable does not read the file, and would add the cassette.
     repo = _repository(tmp_path / "repo")
+    _a_configuration_that_ignores_everything(tmp_path, tmp_path / "gitconfig")
+    monkeypatch.setenv(name, str(tmp_path / "gitconfig"))
+    with pytest.raises(InsideWorkTree, match=WITHOUT):
+        _make(repo / "sessions")
+    assert not (repo / "sessions").exists()
+
+
+def test_a_cassette_that_git_ignores_with_the_file_the_environment_names_and_without_it_is_made(
+    tmp_path, home, monkeypatch
+):
+    repo = _repository(tmp_path / "repo")
+    _a_configuration_that_ignores_everything(tmp_path, home / ".gitconfig")
     _a_configuration_that_ignores_everything(tmp_path, tmp_path / "gitconfig")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     _make(repo / "sessions")
@@ -263,7 +283,7 @@ def test_a_configuration_file_the_environment_tells_git_to_pass_over_is_not_read
     repo = _repository(tmp_path / "repo")
     _a_configuration_that_ignores_everything(tmp_path, home / ".gitconfig")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    with pytest.raises(InsideWorkTree, match="git does not ignore it"):
+    with pytest.raises(InsideWorkTree, match=WITH):
         _make(repo / "sessions")
     assert not (repo / "sessions").exists()
 
@@ -290,24 +310,63 @@ def test_a_system_configuration_file_the_environment_tells_git_to_pass_over_is_n
     repo = _repository(tmp_path / "repo")
     _a_system_file_alone_ignores_everything_for_the_callers_git(tmp_path, home, monkeypatch)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
-    with pytest.raises(InsideWorkTree, match="git does not ignore it"):
+    with pytest.raises(InsideWorkTree, match=WITH):
+        _make(repo / "sessions")
+    assert not (repo / "sessions").exists()
+
+
+def _name_an_excludes_file(monkeypatch, by, file) -> None:
+    """Put `core.excludesFile=<file>` in the environment, in the variables `by` names."""
+    if by == "GIT_CONFIG_COUNT":
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.excludesFile")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(file))
+    else:
+        # As `git -c core.excludesFile=<file>` hands it to the commands it runs.
+        monkeypatch.setenv("GIT_CONFIG_PARAMETERS", f"'core.excludesFile={file}'")
+
+
+@pytest.mark.parametrize("by", ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"])
+def test_configuration_the_environment_gives_as_a_command_line_would_cannot_make_git_ignore_a_cassette(
+    tmp_path, monkeypatch, by
+):
+    repo = _repository(tmp_path / "repo")
+    (tmp_path / "ignore-all").write_text("*\n")
+    _name_an_excludes_file(monkeypatch, by, tmp_path / "ignore-all")
+    with pytest.raises(InsideWorkTree, match=WITHOUT):
         _make(repo / "sessions")
     assert not (repo / "sessions").exists()
 
 
 @pytest.mark.parametrize("by", ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"])
-def test_git_reads_the_configuration_the_environment_gives_as_a_command_line_would(tmp_path, monkeypatch, by):
+def test_git_reads_the_configuration_the_environment_gives_as_a_command_line_would(tmp_path, home, monkeypatch, by):
+    # `~/.gitconfig` ignores every path. The environment names another excludes file, with no
+    # rule in it, so the caller's git would add the cassette.
+    repo = _repository(tmp_path / "repo")
+    _a_configuration_that_ignores_everything(tmp_path, home / ".gitconfig")
+    (tmp_path / "ignore-nothing").write_text("")
+    _name_an_excludes_file(monkeypatch, by, tmp_path / "ignore-nothing")
+    with pytest.raises(InsideWorkTree, match=WITH):
+        _make(repo / "sessions")
+    assert not (repo / "sessions").exists()
+
+
+def test_the_refusal_of_a_cassette_git_does_not_ignore_names_no_place_for_a_rule(tmp_path):
+    repo = _repository(tmp_path / "repo")
+    with pytest.raises(InsideWorkTree) as refusal:
+        _make(repo / "sessions")
+    assert str(refusal.value).endswith("with HALLEY_SESSIONS_DIR, or have git ignore this one.")
+
+
+def test_the_refusal_after_a_c_option_says_where_a_rule_counts(tmp_path, monkeypatch):
     repo = _repository(tmp_path / "repo")
     (tmp_path / "ignore-all").write_text("*\n")
-    if by == "GIT_CONFIG_COUNT":
-        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-        monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.excludesFile")
-        monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(tmp_path / "ignore-all"))
-    else:
-        # As `git -c core.excludesFile=<file>` hands it to the commands it runs.
-        monkeypatch.setenv("GIT_CONFIG_PARAMETERS", f"'core.excludesFile={tmp_path / 'ignore-all'}'")
-    _make(repo / "sessions")
-    assert (repo / "sessions" / ROOT).is_dir()
+    _name_an_excludes_file(monkeypatch, "GIT_CONFIG_PARAMETERS", tmp_path / "ignore-all")
+    with pytest.raises(InsideWorkTree) as refusal:
+        _make(repo / "sessions")
+    said = str(refusal.value)
+    assert "a `git -c` option" in said
+    assert said.endswith("have git ignore this one by a rule in a .gitignore or in the repository's info/exclude.")
 
 
 @pytest.mark.parametrize("name", ["GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"])
@@ -403,6 +462,31 @@ def test_a_work_tree_whose_path_is_not_utf_8_is_refused_as_any_other(tmp_path, m
         pytest.skip("this file system takes no name that is not UTF-8")
     _stand_in(monkeypatch, tree, GIT_DIR=other / ".git")
     with pytest.raises(InsideWorkTree, match="git does not ignore it"):
+        _make(tree / "sessions")
+    assert list(tree.iterdir()) == []
+
+
+def test_in_the_work_tree_the_environment_names_its_configuration_cannot_make_git_ignore_a_cassette(
+    tmp_path, monkeypatch
+):
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    tree.mkdir()
+    (tmp_path / "ignore-all").write_text("*\n")
+    _name_an_excludes_file(monkeypatch, "GIT_CONFIG_COUNT", tmp_path / "ignore-all")
+    _stand_in(monkeypatch, tmp_path / "elsewhere", GIT_DIR=other / ".git", GIT_WORK_TREE=tree)
+    with pytest.raises(InsideWorkTree, match=WITHOUT):
+        _make(tree / "sessions")
+    assert list(tree.iterdir()) == []
+
+
+def test_in_the_work_tree_the_environment_names_git_reads_the_configuration_it_gives(tmp_path, home, monkeypatch):
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
+    tree.mkdir()
+    _a_configuration_that_ignores_everything(tmp_path, home / ".gitconfig")
+    _stand_in(
+        monkeypatch, tmp_path / "elsewhere", GIT_DIR=other / ".git", GIT_WORK_TREE=tree, GIT_CONFIG_GLOBAL=os.devnull
+    )
+    with pytest.raises(InsideWorkTree, match=WITH):
         _make(tree / "sessions")
     assert list(tree.iterdir()) == []
 
