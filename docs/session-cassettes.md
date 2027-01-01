@@ -203,6 +203,46 @@ four things.
   session held at an event.
 - **A launcher** that fixes the id of a new session and starts it from a fork point.
 
+### What a plugin looks like
+
+Of the four things, Halley asks for two today: the files of a session and the adapter. A
+plugin that gives them is an object with two methods, `session_files` and `adapter`. Its
+package names it in `pyproject.toml`, under the harness's name:
+
+```toml
+[project.entry-points."halley.session_plugins"]
+some-harness = "some_package:SomePlugin"
+```
+
+```python
+from pathlib import Path
+from types import SimpleNamespace
+
+
+class SomePlugin:
+    def session_files(self, session_id):
+        directory = Path.home() / ".some-harness" / "sessions" / session_id
+        if not directory.is_dir():
+            return None  # the harness has no such session
+        return SimpleNamespace(
+            growing={"log.jsonl": directory / "log.jsonl"},  # files that only grow
+            rewritten={"settings.json": directory / "settings.json"},  # files the harness rewrites
+        )
+
+    def adapter(self):
+        return SomeAdapter()
+
+
+class SomeAdapter:  # in a real plugin, an adapter written for the `atif` package
+    def import_path(self, source, destination, *, options=None):
+        ...
+```
+
+`session_files` gives an object with the attributes `growing` and `rewritten`. Each is a
+mapping from a file's name in the session to the absolute path it is at. The two are read as
+attributes, so a dict with `growing` and `rewritten` as its keys is refused. `adapter()` gives
+the adapter, which has to have `import_path`.
+
 The first plugin is for Kiro CLI. It is a separate, private package and is not in this
 repository.
 

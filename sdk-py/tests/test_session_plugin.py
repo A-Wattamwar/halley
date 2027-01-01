@@ -6,6 +6,7 @@ A plugin is installed for a test as a package is: a directory on `sys.path` with
 """
 
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -75,6 +76,9 @@ def install(tmp_path, monkeypatch):
     yield install
     for module in modules:
         sys.modules.pop(module, None)
+
+
+PAGE = Path(__file__).resolve().parents[2] / "docs" / "session-cassettes.md"
 
 
 def _plugin(session_files=None, adapter=None):
@@ -442,6 +446,27 @@ def test_a_mapping_that_is_not_a_dict_is_taken():
     files = _gives(growing=MappingProxyType({"log.jsonl": "/store/log.jsonl"}), rewritten=MappingProxyType({}))
 
     assert files.session_files(SESSION).growing == {"log.jsonl": Path("/store/log.jsonl")}
+
+
+def test_the_example_plugin_on_the_design_page_is_one_halley_takes(tmp_path, monkeypatch):
+    if not PAGE.is_file():
+        pytest.skip("the design page is not beside these tests")
+    blocks = re.findall(r"```python\n(.*?)```", PAGE.read_text(), flags=re.DOTALL)
+    (example,) = [block for block in blocks if "class SomePlugin" in block]
+    names = {}
+    exec(example, names)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    directory = tmp_path / ".some-harness" / "sessions" / SESSION
+    directory.mkdir(parents=True)
+
+    found = plugin.Plugin("some-harness", names["SomePlugin"]())
+
+    files = found.session_files(SESSION)
+    assert files.growing == {"log.jsonl": directory / "log.jsonl"}
+    assert files.rewritten == {"settings.json": directory / "settings.json"}
+    with pytest.raises(NoSession):
+        found.session_files("a-session-the-harness-does-not-have")
+    assert callable(found.adapter().import_path)
 
 
 @pytest.mark.parametrize(
