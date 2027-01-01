@@ -539,6 +539,18 @@ def test_git_is_given_a_variable_that_was_set_past_os_environ(tmp_path, home, mo
     assert list(tree.iterdir()) == []
 
 
+def test_a_work_tree_whose_name_ends_in_a_newline_is_refused_as_any_other(tmp_path, monkeypatch):
+    other, tree = _repository(tmp_path / "other"), tmp_path / "tree\n"
+    try:
+        tree.mkdir()
+    except OSError:
+        pytest.skip("this file system takes no name with a newline in it")
+    _stand_in(monkeypatch, tree, GIT_DIR=other / ".git")
+    with pytest.raises(InsideWorkTree, match="git does not ignore it"):
+        _make(tree / "sessions")
+    assert list(tree.iterdir()) == []
+
+
 def test_a_cassette_outside_the_work_tree_the_environment_names_is_made(tmp_path, monkeypatch):
     other, tree = _repository(tmp_path / "other"), tmp_path / "tree"
     _stand_in(monkeypatch, tree, GIT_DIR=other / ".git", GIT_WORK_TREE=tree)

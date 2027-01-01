@@ -334,8 +334,9 @@ def refuse_work_tree(directory: Path) -> None:
         _refuse_unless_ignored(directory, asked_in=existing)
     if any(name in os.environ for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
         tops = [_git("rev-parse", "--show-toplevel", configuration=configuration) for configuration in (True, False)]
+        # Git ends the path with one newline. One before it is part of the tree's name.
         trees = {
-            Path(os.fsdecode(top.stdout).rstrip("\n")).resolve()
+            Path(os.fsdecode(top.stdout.removesuffix(b"\n"))).resolve()
             for top in tops
             if top is not None and top.returncode == 0
         }
