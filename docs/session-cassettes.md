@@ -1,9 +1,9 @@
 # Session cassettes
 
-> **Design.** No command on this page is built yet. Two pieces of `record` are, in
-> `sdk-py/halley_sdk/session/`: the cassette's directory (`cassette.py`), and deriving the
-> events file and the view from it (`stage.py`, `derive.py`). The page says what will be
-> built, in what order, and what it will not do.
+> **Design.** No command on this page is built yet. Three pieces of `record` are, in
+> `sdk-py/halley_sdk/session/`: the cassette's directory (`cassette.py`), deriving the
+> events file and the view from it (`stage.py`, `derive.py`), and how a plugin is found
+> (`plugin.py`). The page says what will be built, in what order, and what it will not do.
 
 ## Goal
 
@@ -165,10 +165,18 @@ takes its file snapshot.
 ## Harness support
 
 The session commands are the same for every harness. What differs by harness lives in a plugin:
-a separate Python package that Halley finds once it is installed. A plugin gives four things.
+a separate Python package that Halley finds once it is installed. It is found by an entry
+point in the group `halley.session_plugins`, named for the harness, which names a class or a
+function that gives the plugin. If two installed packages give different plugins for one
+harness, Halley stops and names both. A plugin does not have to import Halley. A plugin gives
+four things.
 
 - **The files of a session:** where the harness keeps them, which only grow, and which it
-  rewrites.
+  rewrites. The plugin's `session_files` gives, for a session's id, each file's name in the
+  session and the absolute path it is at now, or `None` for a session the harness does not
+  have. The files are laid out for the adapter in one directory, so Halley refuses an answer
+  in which two files have one name, or one file is named where the directory of another
+  would be.
 - **An adapter** that turns the harness's files into ATIF events. It is an adapter for the `atif`
   package, so it also works with that package on its own. The `atif` package ships adapters for
   other harnesses, among them Claude Code, Codex CLI and Cursor. Halley calls it once for each
@@ -319,8 +327,8 @@ One pull request each, stacked. The Kiro CLI plugin is built beside them, in its
 
 1. This page.
 2. `record`: the cassette directory, blobs, the view, and how a plugin is found. It is a stack
-   of pull requests of its own. The cassette directory is the first, and deriving the events
-   file and the view is the second.
+   of pull requests of its own. The cassette directory is the first, deriving the events
+   file and the view is the second, and how a plugin is found is the third.
 3. `play`.
 4. `savepoint`, and file snapshots at a savepoint and at each `record`.
 5. `fork`.
