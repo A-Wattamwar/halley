@@ -309,9 +309,11 @@ def refuse_work_tree(directory: Path) -> None:
     Git is asked about it in the directory, and without the `GIT_*` variables of the
     environment, which could name another repository.
 
-    The other is looked for when `GIT_DIR` or `GIT_WORK_TREE` is set. It is the tree git works
-    on where the process stands, with the environment as it is: the tree that `git add` would
-    add to if it were run there.
+    The other is looked for when `GIT_DIR`, `GIT_WORK_TREE` or `GIT_COMMON_DIR` is set. It is
+    the tree git works on where the process stands, with the environment as it is: the tree
+    that `git add` would add to if it were run there. `GIT_COMMON_DIR` leaves the tree as it is
+    and names another place for the repository's `info/exclude` and configuration, so git,
+    run there, can ignore less than it does without the variable.
 
     In either tree the directory is allowed only if git says it ignores it, and git is asked
     twice: with the variables of the environment that begin with `GIT_CONFIG_`, which give it
@@ -330,7 +332,7 @@ def refuse_work_tree(directory: Path) -> None:
     existing = next(path for path in (directory, *directory.parents) if path.is_dir())
     if any((path / ".git").exists() for path in (existing, *existing.parents)):
         _refuse_unless_ignored(directory, asked_in=existing)
-    if "GIT_DIR" in os.environ or "GIT_WORK_TREE" in os.environ:
+    if any(name in os.environ for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")):
         tops = [_git("rev-parse", "--show-toplevel", configuration=configuration) for configuration in (True, False)]
         trees = {
             Path(os.fsdecode(top.stdout).rstrip("\n")).resolve()

@@ -584,6 +584,31 @@ def test_in_the_environment_git_gives_a_hook_a_cassette_outside_the_work_tree_is
         _make(tree / "not-ignored")
 
 
+# `GIT_COMMON_DIR` names where git reads the repository's `info/exclude` and configuration.
+
+@pytest.mark.parametrize("named_as", ["an absolute path", "a path from where the process stands"])
+def test_a_cassette_that_only_the_exclude_file_ignores_is_refused_when_git_reads_another(
+    tmp_path, monkeypatch, named_as
+):
+    repo, other = _repository(tmp_path / "repo"), _repository(tmp_path / "other")
+    (repo / ".git" / "info").mkdir(exist_ok=True)
+    (repo / ".git" / "info" / "exclude").write_text("sessions/\n")
+    common = other / ".git" if named_as == "an absolute path" else "../other/.git"
+    _stand_in(monkeypatch, repo, GIT_COMMON_DIR=common)
+    with pytest.raises(InsideWorkTree, match=WITH):
+        _make(repo / "sessions")
+    assert not (repo / "sessions").exists()
+
+
+def test_a_cassette_that_the_work_tree_ignores_is_made_when_git_reads_another_exclude_file(tmp_path, monkeypatch):
+    repo, other = _repository(tmp_path / "repo"), _repository(tmp_path / "other")
+    (repo / ".gitignore").write_text("sessions/\n")
+    _stand_in(monkeypatch, repo, GIT_COMMON_DIR=other / ".git")
+    _make(repo / "sessions")
+    _make(repo / "sessions")
+    assert (repo / "sessions" / ROOT).is_dir()
+
+
 def test_a_repository_with_no_work_tree_refuses_nothing(tmp_path, monkeypatch):
     subprocess.run(["git", "init", "--quiet", "--bare", str(tmp_path / "bare.git")], check=True)
     _stand_in(monkeypatch, tmp_path / "tree", GIT_DIR=tmp_path / "bare.git")
