@@ -289,6 +289,9 @@ A recording holds everything typed or read in the session, credentials included.
   file named by `GIT_CONFIG_GLOBAL` gives does not let a cassette in, since a `git add` run
   later without it would stage the cassette. Those variables can add a refusal and cannot
   take one away.
+- The check runs git, and git runs what its configuration names, as it does when the user
+  runs it. A program named by `core.fsmonitor` is one, whether the repository's
+  configuration, the user's or the environment's names it.
 - `HALLEY_SESSIONS_DIR` has to hold an absolute path. A `~` in it is not expanded.
 - A cassette's directories are made with mode 700 and its files with 600, whatever the umask
   is, so only the user who recorded can read them.
